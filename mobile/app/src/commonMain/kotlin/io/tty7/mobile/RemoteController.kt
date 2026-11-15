@@ -15,6 +15,7 @@ data class RemoteState(
     val terminalSynced: Boolean = false, val terminalError: String? = null, val error: String? = null,
     val reconnecting: Boolean = false,
     val connectionRequested: Boolean = false,
+    val agentMonitoring: Boolean = false,
     val notificationNavigation: Long = 0,
 )
 class RemoteController(
@@ -59,7 +60,11 @@ class RemoteController(
         fun apply(pane: Pane) = pane.copy(agentName = name, agentStatus = status, agentRevision = revision)
     }
     private val agentReadings = mutableMapOf<Long, AgentReading>()
-    private val notificationReadings = mutableMapOf<Long, AgentReading>()
+    // Unlike renderer state, notification checkpoints survive transport reconnects.
+    private val notificationReadings = mutableMapOf<Pair<String, Long>, AgentReading>()
+    private val notificationBaselines = mutableSetOf<Pair<String, Long>>()
+    private var notificationHost: String? = null
+    private var discardStoredNotificationCheckpoints = false
     private fun fail(error: Throwable) {
         mutable.value = mutable.value.copy(error = error.message ?: "Remote connection failed")
     }
@@ -82,9 +87,17 @@ class RemoteController(
             val stored = platform.loadComputers()
             currentCoroutineContext().ensureActive()
             val computers = listOfNotNull(retainedComputer(stored))
+            val host = computers.singleOrNull()?.takeUnless { it.pending }?.hostId
+            val checkpoints = host?.let { platform.loadAgentNotificationCheckpoints(it) }.orEmpty()
+            currentCoroutineContext().ensureActive()
             withContext(NonCancellable) {
                 if (computers != stored) platform.saveComputers(computers)
                 mutable.value = mutable.value.copy(computers = computers, computer = computers.singleOrNull())
+                notificationHost = host
+                if (discardStoredNotificationCheckpoints) host?.let(platform::clearAgentNotificationCheckpoints)
+                else checkpoints.takeLast(4096).forEach {
+                    notificationReadings[it.workspaceId to it.paneId] = AgentReading(it.revision, it.name, it.status)
+                }
                 loaded = true
             }
         }
@@ -177,6 +190,11 @@ class RemoteController(
             return
         }
         automaticConnection = true
+        discardStoredNotificationCheckpoints = false
+        if (notificationHost != computer.hostId) {
+            notificationReadings.clear()
+            notificationHost = computer.hostId
+        }
         restoring?.cancel()
         lifetime.invalidate()
         val generation = lifetime.generation
@@ -186,7 +204,7 @@ class RemoteController(
         val previous = connection
         previous?.cancel()
         socket?.close()
-        mutable.value = mutable.value.copy(computer = computer, connected = false, status = "Connecting", error = null,
+        mutable.value = mutable.value.copy(computer = computer, connected = false, agentMonitoring = false, status = "Connecting", error = null,
             verificationCode = computer.verificationCode, reconnecting = true, connectionRequested = true)
         if (!networkAvailable) {
             mutable.value = mutable.value.copy(status = "Reconnecting")
@@ -280,7 +298,19 @@ class RemoteController(
                             currentCoroutineContext().ensureActive()
                             mutable.value = mutable.value.copy(connected = true, status = "Connected", error = null, reconnecting = false)
                             refresh()
-                            action { request("watch_agents", id = 9_007_199_254_740_991L) }
+                            action {
+                                try {
+                                    request("watch_agents", id = 9_007_199_254_740_991L)
+                                    if (lifetime.accepts(generation) && socket === remote) {
+                                        mutable.value = mutable.value.copy(agentMonitoring = true)
+                                    }
+                                } catch (e: Exception) {
+                                    // An authenticated socket without its agent watch cannot
+                                    // deliver alerts. Reconnect and register the watch again.
+                                    if (e !is CancellationException && socket === remote) remote.close()
+                                    throw e
+                                }
+                            }
                             if (foreground && notificationTarget == null && mutable.value.terminalError == null) {
                                 mutable.value.terminalSelection?.let { (workspace, pane) -> selectTerminal(workspace, pane) }
                             }
@@ -407,13 +437,13 @@ class RemoteController(
                 pendingSubscriptions.clear()
                 retiredRequests.clear()
                 agentReadings.clear()
-                notificationReadings.clear()
+                notificationBaselines.clear()
                 subscribedFeed = null
                 failedTerminal = null
                 invalidateTerminalIntent()
                 mutable.value.terminal?.close()
                 val waitingForNetwork = lifetime.active && automaticConnection && !networkAvailable
-                mutable.value = mutable.value.copy(connected = false, terminal = null, terminalSynced = false,
+                mutable.value = mutable.value.copy(connected = false, agentMonitoring = false, terminal = null, terminalSynced = false,
                     status = if (waitingForNetwork) "Reconnecting" else "Disconnected", reconnecting = waitingForNetwork)
             }
             return ConnectionAttempt(approved, authenticated)
@@ -501,9 +531,23 @@ class RemoteController(
         val agent = message["agent"]?.takeUnless { it is JsonNull }?.jsonObject
         val reading = AgentReading(message.text("agent_revision").toULong(),
             agent?.optionalText("name"), agent?.optionalText("status"))
-        val previous = notificationReadings[paneId]
-        if (previous != null && reading.revision <= previous.revision) return
-        notificationReadings[paneId] = reading
+        val workspaceId = message.text("workspace_id")
+        val key = workspaceId to paneId
+        val initial = message.getValue("initial").jsonPrimitive.boolean
+        val baseline = initial && notificationBaselines.add(key)
+        val previous = notificationReadings[key]
+        // A first snapshot may come from a restarted daemon with lower revisions.
+        // It establishes a new baseline, without replaying old alerts.
+        if (!baseline && previous != null && reading.revision <= previous.revision) return
+        val changed = previous?.status != reading.status || previous?.name != reading.name
+        val recovered = baseline && previous != null && reading.revision > previous.revision && changed
+        notificationReadings[key] = reading
+        if (notificationReadings.size > 4096) {
+            val evicted = notificationReadings.keys.first()
+            notificationReadings.remove(evicted)
+            notificationBaselines.remove(evicted)
+            agentReadings.remove(evicted.second)
+        }
         val known = agentReadings[paneId]
         if (known == null || reading.revision >= known.revision) {
             agentReadings[paneId] = reading
@@ -516,15 +560,16 @@ class RemoteController(
             mutable.value.terminal?.takeIf { it.pane.id == paneId }?.let { it.updatePane(reading.apply(it.pane)) }
             mutable.value = mutable.value.copy(workspaces = workspaces, terminalSelection = selected)
         }
-        val workspaceId = message.text("workspace_id")
         val viewingTarget = foreground && terminalVisible && mutable.value.computer?.hostId == computer.hostId &&
             mutable.value.terminalSelection?.let { (workspace, pane) -> workspace == workspaceId && pane.id == paneId } == true
-        if (!viewingTarget && !message.getValue("initial").jsonPrimitive.boolean && reading.name != null &&
+        if (!viewingTarget && (!initial || recovered) && reading.name != null &&
             (reading.status == "done" || reading.status == "waiting") &&
-            (previous?.status != reading.status || previous?.name != reading.name)) {
+            changed) {
             platform.notifyAgent(AgentNotification(computer.hostId, workspaceId, paneId,
                 reading.name, message.text("title"), reading.status!!))
         }
+        platform.saveAgentNotificationCheckpoint(computer.hostId,
+            AgentNotificationCheckpoint(workspaceId, paneId, reading.revision, reading.name, reading.status))
     }
     private fun reconcileAgent(pane: Pane): Pane {
         val previous = agentReadings[pane.id]
@@ -537,6 +582,8 @@ class RemoteController(
     }
     fun refresh() = action {
         if (!refreshing.tryLock()) return@action
+        val remote = socket
+        val generation = lifetime.generation
         try {
             val terminalIntent = selectionIntent
             val result = request("list").jsonObject
@@ -573,6 +620,11 @@ class RemoteController(
                     mutable.value = mutable.value.copy(terminalSelection = workspace to listed)
                 } else if (terminalIntent == selectionIntent) leaveTerminal()
             }
+        } catch (e: IllegalStateException) {
+            // The list poll is also our authenticated application heartbeat.
+            // A silent socket must not keep reporting healthy notification delivery.
+            if (e.message.orEmpty().startsWith("list timed out;") && lifetime.accepts(generation) && socket === remote) remote?.close()
+            throw e
         } finally { refreshing.unlock() }
     }
     fun createWorkspace(name: String) = action {
@@ -748,6 +800,7 @@ class RemoteController(
         ensureLoaded()
         if (mutable.value.computers.singleOrNull()?.hostId != computer.hostId) return@action
         automaticConnection = false
+        clearNotificationCheckpoints()
         mutable.value = mutable.value.copy(connectionRequested = false)
         notificationTarget = null
         val unpairing = currentCoroutineContext()[Job]
@@ -772,14 +825,21 @@ class RemoteController(
         actions.toList().forEach { it.cancel() }
         connection?.cancel()
         socket?.close()
-        mutable.value = mutable.value.copy(connected = false, terminal = null, terminalSynced = false, reconnecting = false)
+        mutable.value = mutable.value.copy(connected = false, agentMonitoring = false, terminal = null, terminalSynced = false, reconnecting = false)
     }
     fun disconnect() {
         automaticConnection = false
+        clearNotificationCheckpoints()
         mutable.value = mutable.value.copy(connectionRequested = false)
         notificationTarget = null
         clearTerminalSelection()
         stopConnection()
+    }
+    private fun clearNotificationCheckpoints() {
+        discardStoredNotificationCheckpoints = true
+        notificationReadings.clear()
+        notificationBaselines.clear()
+        notificationHost?.let(platform::clearAgentNotificationCheckpoints)
     }
     private fun retainTerminalFailure(message: String) {
         val intent = invalidateTerminalIntent()

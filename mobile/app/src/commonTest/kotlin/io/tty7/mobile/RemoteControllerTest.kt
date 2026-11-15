@@ -488,6 +488,161 @@ class RemoteControllerTest {
         controller.setBackgroundMonitoring(false)
     }
 
+    @Test fun failedAgentWatchReconnectsAndDeliversAlertsWithoutForegroundReturn() = runTest {
+        val platform = ControlledPlatform(listOf(approved), pending)
+        platform.socket.respondToAgentWatch = false
+        val controller = authenticatedController(platform)
+        controller.setBackgroundMonitoring(true)
+        controller.setForeground(false)
+        assertFalse(controller.state.value.agentMonitoring)
+        advanceTimeBy(1_001)
+        runCurrent()
+        assertTrue(platform.socket.closed, "A socket without an agent watch must be retired")
+        assertFalse(controller.state.value.connected)
+        assertTrue(controller.state.value.connectionRequested)
+        val resumed = platform.nextSocket().apply { authenticate() }
+        advanceTimeBy(1_001)
+        runCurrent()
+        resumed.response(2, listing())
+        resumed.agentUpdate("working", 1, initial = true)
+        resumed.agentUpdate("waiting", 2)
+        resumed.agentUpdate("done", 3)
+        runCurrent()
+        assertTrue(controller.state.value.agentMonitoring)
+        assertEquals(listOf("waiting", "done"), platform.notifications.map { it.status })
+        controller.disconnect()
+        controller.setBackgroundMonitoring(false)
+    }
+
+    @Test fun networkAccessRestoresAgentWatchWhileActivityRemainsStopped() = runTest {
+        val platform = ControlledPlatform(listOf(approved), pending)
+        val controller = authenticatedController(platform)
+        controller.setBackgroundMonitoring(true)
+        controller.setForeground(false)
+        assertTrue(controller.state.value.agentMonitoring)
+        controller.networkChanged(false)
+        runCurrent()
+        assertFalse(controller.state.value.agentMonitoring)
+        assertFalse(controller.state.value.connected)
+        assertTrue(controller.state.value.connectionRequested)
+        advanceTimeBy(30_000)
+        runCurrent()
+        assertEquals(1, platform.connections.size)
+        val resumed = platform.nextSocket().apply { authenticate() }
+        controller.networkChanged(true)
+        runCurrent()
+        resumed.response(2, listing())
+        resumed.agentUpdate("working", 1, initial = true)
+        resumed.agentUpdate("waiting", 2)
+        runCurrent()
+        assertTrue(controller.state.value.agentMonitoring)
+        assertEquals(listOf("waiting"), platform.notifications.map { it.status })
+        assertNull(controller.state.value.terminal)
+        controller.disconnect()
+        controller.setBackgroundMonitoring(false)
+    }
+
+    @Test fun reconnectReportsWaitingAndDoneMissedWhileOfflineExactlyOnce() = runTest {
+        val platform = ControlledPlatform(listOf(approved), pending)
+        val controller = authenticatedController(platform)
+        platform.socket.agentUpdate("working", 10, initial = true)
+        platform.socket.agentUpdate("working", 20, initial = true, paneId = 9)
+        runCurrent()
+        controller.setBackgroundMonitoring(true)
+        controller.setForeground(false)
+        controller.networkChanged(false)
+        runCurrent()
+        val resumed = platform.nextSocket().apply { authenticate() }
+        controller.networkChanged(true)
+        runCurrent()
+        resumed.response(2, listing("done", revision = 11))
+        resumed.agentUpdate("done", 11, initial = true)
+        resumed.agentUpdate("waiting", 21, initial = true, paneId = 9)
+        resumed.agentUpdate("done", 12)
+        resumed.agentUpdate("waiting", 22, paneId = 9)
+        runCurrent()
+        assertEquals(listOf("done", "waiting"), platform.notifications.map { it.status })
+        controller.networkChanged(false)
+        runCurrent()
+        val again = platform.nextSocket().apply { authenticate() }
+        controller.networkChanged(true)
+        runCurrent()
+        again.response(3, listing("done", revision = 12))
+        again.agentUpdate("done", 12, initial = true)
+        again.agentUpdate("waiting", 22, initial = true, paneId = 9)
+        runCurrent()
+        assertEquals(2, platform.notifications.size, "An unchanged reconnect snapshot must not alert again")
+        controller.disconnect()
+        controller.setBackgroundMonitoring(false)
+    }
+
+    @Test fun restoredServiceReconcilesPersistedAgentStateWithoutOpeningActivity() = runTest {
+        val platform = ControlledPlatform(listOf(approved), pending)
+        val first = authenticatedController(platform)
+        platform.socket.agentUpdate("working", 10, initial = true)
+        runCurrent()
+        first.setForeground(false)
+        runCurrent()
+        val resumed = platform.nextSocket().apply { authenticate() }
+        val restored = controller(platform)
+        restored.setBackgroundMonitoring(true)
+        runCurrent()
+        resumed.response(1, listing("done", revision = 11))
+        resumed.agentUpdate("done", 11, initial = true)
+        runCurrent()
+        assertEquals(listOf("done"), platform.notifications.map { it.status })
+        assertEquals("done", platform.checkpoints.getValue(approved.hostId).getValue("workspace" to pane.id).status)
+        assertNull(restored.state.value.terminal)
+        restored.disconnect()
+        assertTrue(platform.checkpoints[approved.hostId].isNullOrEmpty(), "Explicit disconnect clears recovery checkpoints")
+        restored.setBackgroundMonitoring(false)
+    }
+
+    @Test fun stalledApplicationHeartbeatReconnectsInBackgroundAndRecoversCompletion() = runTest {
+        val platform = ControlledPlatform(listOf(approved), pending)
+        val controller = authenticatedController(platform)
+        platform.socket.agentUpdate("working", 10, initial = true)
+        runCurrent()
+        controller.setBackgroundMonitoring(true)
+        controller.setForeground(false)
+        advanceTimeBy(3_001) // First periodic list request receives no response.
+        runCurrent()
+        assertTrue(platform.socket.closed)
+        assertFalse(controller.state.value.agentMonitoring)
+        val resumed = platform.nextSocket().apply { authenticate() }
+        advanceTimeBy(1_001)
+        runCurrent()
+        resumed.response(3, listing("done", revision = 11))
+        resumed.agentUpdate("done", 11, initial = true)
+        runCurrent()
+        assertTrue(controller.state.value.agentMonitoring)
+        assertEquals(listOf("done"), platform.notifications.map { it.status })
+        controller.disconnect()
+        controller.setBackgroundMonitoring(false)
+    }
+
+    @Test fun recoveryCheckpointsEvictOldPanesAtTheirHardLimit() = runTest {
+        val platform = ControlledPlatform(listOf(approved), pending)
+        val controller = authenticatedController(platform)
+        for (id in 1L..4097L) platform.socket.agentUpdate("working", 10, initial = true, paneId = id)
+        runCurrent()
+        controller.setBackgroundMonitoring(true)
+        controller.setForeground(false)
+        controller.networkChanged(false)
+        runCurrent()
+        val resumed = platform.nextSocket().apply { authenticate() }
+        controller.networkChanged(true)
+        runCurrent()
+        resumed.response(2, listing())
+        resumed.agentUpdate("done", 11, initial = true, paneId = 4097)
+        resumed.agentUpdate("done", 11, initial = true, paneId = 1)
+        runCurrent()
+        assertEquals(listOf(4097L), platform.notifications.map { it.paneId },
+            "Recent panes recover their alert; evicted panes establish a silent baseline")
+        controller.disconnect()
+        controller.setBackgroundMonitoring(false)
+    }
+
     @Test fun notificationTapUsesPairedHostAndExactListedPaneAfterForegroundRestore() = runTest {
         val platform = ControlledPlatform(listOf(approved), pending)
         val controller = authenticatedController(platform)
@@ -1616,6 +1771,12 @@ class RemoteControllerTest {
         val connections = mutableListOf<Computer>()
         val notifications = mutableListOf<AgentNotification>()
         override fun notifyAgent(notification: AgentNotification) { notifications.add(notification) }
+        val checkpoints = mutableMapOf<String, MutableMap<Pair<String, Long>, AgentNotificationCheckpoint>>()
+        override suspend fun loadAgentNotificationCheckpoints(hostId: String) = checkpoints[hostId]?.values?.toList().orEmpty()
+        override fun saveAgentNotificationCheckpoint(hostId: String, checkpoint: AgentNotificationCheckpoint) {
+            checkpoints.getOrPut(hostId) { mutableMapOf() }[checkpoint.workspaceId to checkpoint.paneId] = checkpoint
+        }
+        override fun clearAgentNotificationCheckpoints(hostId: String) { checkpoints.remove(hostId) }
         val socket = ControlledSocket()
         private val sockets = mutableListOf(socket)
         fun nextSocket() = ControlledSocket().also { sockets.add(it) }
@@ -1661,6 +1822,7 @@ class RemoteControllerTest {
             get() = encryptedMessages.filter { it.optionalText("type") == "output_ack" }.drop(ackBaseline)
         fun observeAcknowledgments() { ackBaseline = encryptedMessages.count { it.optionalText("type") == "output_ack" } }
         var closed = false
+        var respondToAgentWatch = true
         var sendRelease: CompletableDeferred<Unit>? = null
         override suspend fun send(message: String) {
             check(!closed)
@@ -1670,7 +1832,7 @@ class RemoteControllerTest {
                 if (inner.optionalText("kind") == "encrypted") {
                     check(inner.getValue("sequence").jsonPrimitive.long == nextEncryptedSequence++) { "Encrypted send sequence skipped" }
                     val message = wireJson.parseToJsonElement(inner.text("plain")).jsonObject
-                    if (message.optionalText("op") == "watch_agents") response(message.getValue("id").jsonPrimitive.long, JsonNull)
+                    if (respondToAgentWatch && message.optionalText("op") == "watch_agents") response(message.getValue("id").jsonPrimitive.long, JsonNull)
                 }
             }
             sent.add(outer)

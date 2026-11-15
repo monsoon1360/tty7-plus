@@ -79,7 +79,13 @@ and drives the desktop's panes and agents.
 - **Agent notifications** — task completion and requests for human intervention
   generate Android notifications for every terminal, not just the selected one.
   A foreground connection service keeps receiving status changes in the background;
-  tapping a notification opens its terminal. Allow notification permission.
+  tapping a notification opens its terminal. Allow notification permission and
+  background network access when prompted, so screen-off power saving does not
+  suspend delivery. The persistent notification shows the network and connection
+  status; its **Allow background network access** action can reopen the system prompt.
+  After reconnecting, the phone reconciles its saved last-seen states and alerts
+  for a newly completed or waiting agent. Up to 4096 checkpoints are retained;
+  transient states that end before reconnection have no offline event replay.
   Delivery requires a live connection; this is not offline push.
 - **Chinese-first interface** with light and dark themes, a two-row key bar
   (Enter/CR, Ctrl-J/LF, Esc, Ctrl-C, arrows, and an overflow menu), and precise

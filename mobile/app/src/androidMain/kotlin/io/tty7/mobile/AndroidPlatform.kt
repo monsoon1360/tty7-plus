@@ -54,9 +54,38 @@ private fun validateRelay(url: String, pin: String?) {
 class AndroidPlatform(context: Context) : MobilePlatform {
     private val app = context.applicationContext
     private val appearance = app.getSharedPreferences("appearance", Context.MODE_PRIVATE)
+    private val notificationCheckpoints = app.getSharedPreferences("agent_notification_checkpoints", Context.MODE_PRIVATE)
     override fun loadTheme(): MobileTheme? = MobileTheme.fromId(appearance.getString("theme", null))
     override fun saveTheme(theme: MobileTheme) { appearance.edit().putString("theme", theme.id).apply() }
     override fun notifyAgent(notification: AgentNotification) { AgentNotifications.post(app, notification) }
+    override suspend fun loadAgentNotificationCheckpoints(hostId: String): List<AgentNotificationCheckpoint> = withContext(Dispatchers.IO) {
+        notificationCheckpoints.all.entries.filter { it.key.startsWith("$hostId/") }.takeLast(4096).mapNotNull { entry ->
+            runCatching {
+                val value = wireJson.parseToJsonElement(entry.value as String).jsonObject
+                AgentNotificationCheckpoint(value.text("workspace_id"), value.getValue("pane_id").jsonPrimitive.long,
+                    value.text("revision").toULong(), value.optionalText("name"), value.optionalText("status"))
+            }.getOrNull()
+        }
+    }
+    override fun saveAgentNotificationCheckpoint(hostId: String, checkpoint: AgentNotificationCheckpoint) {
+        val key = "$hostId/${checkpoint.workspaceId}/${checkpoint.paneId}"
+        val value = obj("workspace_id" to JsonPrimitive(checkpoint.workspaceId), "pane_id" to JsonPrimitive(checkpoint.paneId),
+            "revision" to JsonPrimitive(checkpoint.revision.toString()),
+            "name" to (checkpoint.name?.let(::JsonPrimitive) ?: JsonNull),
+            "status" to (checkpoint.status?.let(::JsonPrimitive) ?: JsonNull))
+        val editor = notificationCheckpoints.edit()
+        if (!notificationCheckpoints.contains(key)) {
+            // Keep storage bounded even after many short-lived terminal sessions.
+            val keys = notificationCheckpoints.all.keys
+            keys.take((keys.size - 4095).coerceAtLeast(0)).forEach(editor::remove)
+        }
+        editor.putString(key, value.toString()).apply()
+    }
+    override fun clearAgentNotificationCheckpoints(hostId: String) {
+        val editor = notificationCheckpoints.edit()
+        notificationCheckpoints.all.keys.filter { it.startsWith("$hostId/") }.forEach(editor::remove)
+        editor.apply()
+    }
     private val random = SecureRandom()
     override val deviceName: String get() = "${Build.MANUFACTURER} ${Build.MODEL}".take(128)
     override fun nowSeconds() = System.currentTimeMillis() / 1000

@@ -1,8 +1,10 @@
 package io.tty7.mobile
 
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
@@ -28,9 +30,15 @@ internal class AndroidRemoteOwner private constructor(context: Context) {
     private val preferences = app.getSharedPreferences("agent_monitor", Context.MODE_PRIVATE)
     private val handler = Handler(Looper.getMainLooper())
     private val connectivity = app.getSystemService(ConnectivityManager::class.java)
+    private val power = app.getSystemService(PowerManager::class.java)
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var idleReceiver: BroadcastReceiver? = null
     private var defaultNetwork: Network? = null
+    private var networkHasInternet = false
+    private var networkBlocked = false
     private var networkAvailable = true
+    private var lastMonitorText: String? = null
+    private var lastBackgroundAccess: Boolean? = null
     private var activities = 0
     private var foreground = false
     private var serviceRunning = false
@@ -49,6 +57,7 @@ internal class AndroidRemoteOwner private constructor(context: Context) {
                     wasActive = active
                 }
                 updateService(active)
+                updateMonitor()
             }
         }
     }
@@ -74,7 +83,10 @@ internal class AndroidRemoteOwner private constructor(context: Context) {
 
     fun setForeground(value: Boolean) {
         foreground = value
-        if (value) monitorNetwork()
+        if (value) {
+            monitorNetwork()
+            refreshNetworkAccess()
+        }
         controller.setForeground(value)
         // A previous start may have been rejected while Android was pausing us.
         // Retry on foreground entry even if the controller state hasn't changed.
@@ -92,11 +104,14 @@ internal class AndroidRemoteOwner private constructor(context: Context) {
         serviceRunning = true
         monitorNetwork()
         controller.setBackgroundMonitoring(true)
+        updateMonitor()
     }
 
     fun serviceStopped() {
         serviceRunning = false
         serviceRequested = false
+        lastMonitorText = null
+        lastBackgroundAccess = null
         controller.setBackgroundMonitoring(false)
         if (!foreground) stopNetwork()
         releaseIfUnused()
@@ -105,16 +120,54 @@ internal class AndroidRemoteOwner private constructor(context: Context) {
     private fun releaseIfUnused() {
         if (activities != 0 || serviceRunning || serviceRequested) return
         stopNetwork()
-        controller.disconnect()
+        // Owner disposal is not an explicit disconnect: retain notification
+        // checkpoints so a sticky service restart can reconcile missed updates.
         scope.cancel()
         if (instance === this) instance = null
     }
 
-    private fun updateNetwork(network: Network?, available: Boolean) {
-        if (defaultNetwork == network && networkAvailable == available) return
+    private fun updateNetwork(network: Network?, available: Boolean, blocked: Boolean = if (network == defaultNetwork) networkBlocked else false) {
+        val routeChanged = defaultNetwork != network
         defaultNetwork = network
-        networkAvailable = available
-        controller.networkChanged(available)
+        networkHasInternet = available
+        networkBlocked = blocked
+        refreshNetworkAccess(routeChanged)
+    }
+
+    fun refreshNetworkAccess(routeChanged: Boolean = false) {
+        // INTERNET remains set when Doze or the per-UID firewall blocks this app.
+        // Retire the stale socket and restore the agent watch when access returns.
+        val idleRestricted = power.isDeviceIdleMode && !BackgroundNetworkAccess.allowed(app)
+        val available = networkHasInternet && !networkBlocked && !idleRestricted
+        if (networkAvailable != available || routeChanged) {
+            networkAvailable = available
+            controller.networkChanged(available)
+        }
+        updateMonitor()
+    }
+
+    fun monitorText(): String {
+        val capabilities = defaultNetwork?.let(connectivity::getNetworkCapabilities)
+        val networkName = when {
+            !networkHasInternet -> null
+            capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true -> "VPN"
+            capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "Wi-Fi"
+            capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "移动网络"
+            capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "以太网"
+            else -> "网络"
+        }
+        return monitorConnectionText(controller.state.value, networkName, networkBlocked,
+            power.isDeviceIdleMode && !BackgroundNetworkAccess.allowed(app))
+    }
+
+    private fun updateMonitor() {
+        if (!serviceRunning || !controller.state.value.connectionRequested) return
+        val status = monitorText()
+        val backgroundAccess = BackgroundNetworkAccess.allowed(app)
+        if (status == lastMonitorText && backgroundAccess == lastBackgroundAccess) return
+        AgentNotifications.updateMonitor(app, status)
+        lastMonitorText = status
+        lastBackgroundAccess = backgroundAccess
     }
 
     private fun monitorNetwork() {
@@ -135,14 +188,28 @@ internal class AndroidRemoteOwner private constructor(context: Context) {
             override fun onLost(network: Network) {
                 handler.post { if (networkCallback === this && defaultNetwork == network) updateNetwork(null, false) }
             }
+            override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
+                handler.post {
+                    if (networkCallback === this && defaultNetwork == network) updateNetwork(network, networkHasInternet, blocked)
+                }
+            }
         }
         networkCallback = callback
         connectivity.registerDefaultNetworkCallback(callback)
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) { refreshNetworkAccess() }
+        }
+        idleReceiver = receiver
+        val filter = IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+        if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        else app.registerReceiver(receiver, filter)
     }
 
     private fun stopNetwork() {
         networkCallback?.let { connectivity.unregisterNetworkCallback(it) }
         networkCallback = null
+        idleReceiver?.let(app::unregisterReceiver)
+        idleReceiver = null
     }
 
     companion object {
@@ -160,7 +227,8 @@ class AgentMonitorService : Service() {
     @android.annotation.SuppressLint("WakelockTimeout")
     override fun onCreate() {
         super.onCreate()
-        val notification = AgentNotifications.monitor(this)
+        owner = AndroidRemoteOwner.get(applicationContext)
+        val notification = AgentNotifications.monitor(this, owner.monitorText())
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(AgentNotifications.MONITOR_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         } else startForeground(AgentNotifications.MONITOR_ID, notification)
@@ -169,7 +237,6 @@ class AgentMonitorService : Service() {
         wakeLock = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "tty7:agent-monitor")
             .apply { acquire() }
-        owner = AndroidRemoteOwner.get(applicationContext)
         owner.serviceStarted()
     }
 

@@ -690,7 +690,7 @@ private fun agentStatus(status: String): String = when (status.lowercase()) {
     else -> "状态：$status"
 }
 
-private fun connectionStatus(status: String): String = when (status) {
+internal fun connectionStatus(status: String): String = when (status) {
     "Disconnected" -> "未连接"
     "Connecting" -> "正在连接"
     "Reconnecting" -> "正在重新连接"

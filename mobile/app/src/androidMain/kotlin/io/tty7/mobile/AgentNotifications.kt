@@ -29,15 +29,29 @@ internal object AgentNotifications {
         ))
     }
 
-    fun monitor(context: Context): Notification {
+    fun monitor(context: Context, status: String): Notification {
         channels(context)
         val open = PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         return Notification.Builder(context, MONITOR)
             .setSmallIcon(R.drawable.ic_agent_notification)
-            .setContentTitle("tty7 正在接收 Agent 通知")
-            .setContentText("任务完成或需要确认、回答时通知你")
+            .setContentTitle("tty7 电脑连接")
+            .setContentText(status)
             .setContentIntent(open).setOngoing(true).setCategory(Notification.CATEGORY_SERVICE)
+            .setOnlyAlertOnce(true)
+            .apply {
+                if (!BackgroundNetworkAccess.allowed(context)) {
+                    val request = Intent(context, MainActivity::class.java).setAction(BackgroundNetworkAccess.REQUEST_ACTION)
+                        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    val allow = PendingIntent.getActivity(context, 1, request,
+                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                    addAction(Notification.Action.Builder(null, "允许后台联网", allow).build())
+                }
+            }
             .setShowWhen(false).build()
+    }
+
+    fun updateMonitor(context: Context, status: String) {
+        manager(context).notify(MONITOR_ID, monitor(context, status))
     }
 
     fun post(context: Context, event: AgentNotification) {

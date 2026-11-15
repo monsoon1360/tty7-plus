@@ -173,6 +173,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Recover Android Agent alerts after a temporary connection loss.** Retain
+  the last observed state across reconnects and sticky-service restarts, and
+  notify once when a newer reconnect snapshot reveals a missed completion or
+  request for input. Unchanged snapshots, a fresh pairing and restarted daemon
+  revisions remain silent. An unanswered application heartbeat now retires the
+  stale socket. Checkpoints overwrite previous states and are capped at 4096;
+  explicit disconnect/unpair clears them. This reconciles current states rather
+  than storing an unbounded desktop queue of offline events.
+
+- **Android background alerts handle system network restrictions.** Request the
+  user's battery-optimization exemption for the encrypted notification connection,
+  observe Doze and per-app network blocking, and restore the connection and Agent
+  watch when network access returns. A failed watch registration now reconnects
+  instead of leaving an authenticated connection unable to deliver alerts. The
+  foreground-service notification shows the current network, connection and watch
+  readiness, with an action to allow background network access.
+
 - **Android Agent notifications recover after background process reclamation.**
   The foreground monitor service is now restartable, so Android can restore the
   saved computer connection and continue delivering alerts without requiring the

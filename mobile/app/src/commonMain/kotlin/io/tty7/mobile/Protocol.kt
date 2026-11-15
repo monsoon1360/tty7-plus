@@ -230,6 +230,9 @@ interface RemoteSocket {
     suspend fun receive(): String
     fun close()
 }
+data class AgentNotificationCheckpoint(
+    val workspaceId: String, val paneId: Long, val revision: ULong, val name: String?, val status: String?,
+)
 interface MobilePlatform {
     val deviceName: String
     fun loadTheme(): MobileTheme?
@@ -243,6 +246,9 @@ interface MobilePlatform {
     fun encodeInput(text: String): String
     fun nowSeconds(): Long
     fun notifyAgent(notification: AgentNotification)
+    suspend fun loadAgentNotificationCheckpoints(hostId: String): List<AgentNotificationCheckpoint> = emptyList()
+    fun saveAgentNotificationCheckpoint(hostId: String, checkpoint: AgentNotificationCheckpoint) {}
+    fun clearAgentNotificationCheckpoints(hostId: String) {}
 }
 @Composable expect fun CameraScanner(onScan: (String) -> Unit, onClose: () -> Unit)
 @Composable expect fun TerminalSurface(feed: TerminalFeed?, synced: Boolean, onInput: (String) -> Unit, onResize: (TerminalFeed?, Int, Int) -> Unit, onFailure: (String) -> Unit, shortcuts: kotlinx.coroutines.flow.Flow<String>, agentKind: String?)
