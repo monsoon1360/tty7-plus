@@ -4,10 +4,16 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Typeface
+import android.text.Spannable
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.StyleSpan
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedTextRequest
+import android.view.inputmethod.InputConnection
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.JsonArray
@@ -15,6 +21,8 @@ import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -49,6 +57,69 @@ class NativeTerminalViewTest {
         view.setInputEnabled(false)
         input.commitText("不能发送", 1)
         assertEquals(listOf("中文", "\u007f"), sent)
+        view.dispose()
+    }
+
+    @Test fun imeSnapshotsIncludeCurrentTextSelectionAndLocalComposition() = onMain {
+        val view = NativeTerminalView(InstrumentationRegistry.getInstrumentation().targetContext)
+        val sent = mutableListOf<String>()
+        view.onInput = { sent.add(it) }
+        view.setInputEnabled(true)
+        val input = assertNotNull(view.onCreateInputConnection(EditorInfo()))
+        input.commitText("你好", 1)
+        val request = ExtractedTextRequest()
+        val committed = assertNotNull(input.getExtractedText(request, 0))
+        assertEquals("你好", committed.text)
+        assertEquals(2, committed.selectionStart)
+        assertEquals(2, committed.selectionEnd)
+        assertEquals(0, committed.startOffset)
+        assertEquals(-1, committed.partialStartOffset)
+        assertEquals(-1, committed.partialEndOffset)
+        assertEquals(0, committed.flags)
+
+        val style = StyleSpan(Typeface.BOLD)
+        val preedit = SpannableStringBuilder("h").apply {
+            setSpan(style, 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        input.setComposingText(preedit, 1)
+        request.flags = InputConnection.GET_TEXT_WITH_STYLES
+        val composing = assertNotNull(input.getExtractedText(request, 0))
+        assertEquals("你好h", composing.text.toString())
+        assertEquals(3, composing.selectionStart)
+        val styled = assertIs<Spannable>(composing.text)
+        assertEquals(2, styled.getSpanStart(style))
+        assertEquals(3, styled.getSpanEnd(style))
+        assertTrue(styled.getSpanFlags(style) and Spanned.SPAN_COMPOSING != 0)
+        assertEquals(listOf("你好"), sent, "A snapshot must not submit preedit text")
+
+        input.commitText("hello", 1)
+        assertEquals("你好", committed.text, "Snapshots must not alias the live editable")
+        assertEquals("你好h", composing.text.toString())
+        assertEquals("你好hello", assertNotNull(input.getExtractedText(request, 0)).text.toString())
+        assertEquals(listOf("你好", "hello"), sent)
+        view.reset()
+        assertNull(input.getExtractedText(request, 0), "A stale connection must not expose another pane")
+        view.dispose()
+    }
+
+    @Test fun nestedImeBatchesFlushOnlyAfterTheOutermostEdit() = onMain {
+        val view = NativeTerminalView(InstrumentationRegistry.getInstrumentation().targetContext)
+        val sent = mutableListOf<String>()
+        view.onInput = { sent.add(it) }
+        view.setInputEnabled(true)
+        val input = assertNotNull(view.onCreateInputConnection(EditorInfo()))
+        assertTrue(input.beginBatchEdit())
+        input.commitText("你好", 1)
+        assertTrue(input.beginBatchEdit())
+        input.setComposingText("h", 1)
+        input.setComposingText("hello", 1)
+        input.commitText("hello", 1)
+        assertTrue(input.endBatchEdit(), "The outer batch is still open")
+        assertEquals(emptyList(), sent)
+        assertFalse(input.endBatchEdit(), "The final batch has ended")
+        assertEquals(listOf("你好hello"), sent)
+        assertFalse(input.endBatchEdit(), "An unmatched end must not flush again")
+        assertEquals(listOf("你好hello"), sent)
         view.dispose()
     }
 

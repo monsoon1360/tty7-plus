@@ -18,6 +18,7 @@ import android.os.Bundle
 import android.text.Editable
 import android.text.InputType
 import android.text.Selection
+import android.text.SpannableStringBuilder
 import android.view.ActionMode
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
@@ -31,6 +32,8 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedText
+import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.OverScroller
@@ -1127,8 +1130,26 @@ class NativeTerminalView(context: Context) : View(context) {
         private var committed = ""
         private var batchDepth = 0
         private var pendingSync = false
+        private var extractedTextRequest: ExtractedTextRequest? = null
         init { Selection.setSelection(buffer, 0) }
         override fun getEditable(): Editable = buffer
+
+        override fun getExtractedText(request: ExtractedTextRequest?, flags: Int): ExtractedText? {
+            if (!isCurrent()) return null
+            if (flags and InputConnection.GET_EXTRACTED_TEXT_MONITOR != 0) extractedTextRequest = request
+            return extractedText(request)
+        }
+
+        private fun extractedText(request: ExtractedTextRequest?) = ExtractedText().apply {
+            text = if ((request?.flags ?: 0) and InputConnection.GET_TEXT_WITH_STYLES != 0)
+                SpannableStringBuilder(buffer) else buffer.toString()
+            startOffset = 0
+            partialStartOffset = -1
+            partialEndOffset = -1
+            selectionStart = Selection.getSelectionStart(buffer)
+            selectionEnd = Selection.getSelectionEnd(buffer)
+            flags = 0
+        }
         private fun hasComposition() = getComposingSpanStart(buffer) >= 0 && getComposingSpanEnd(buffer) >= 0
         private fun isCurrent() = connection === this && inputEnabled && !disposed
 
@@ -1152,7 +1173,7 @@ class NativeTerminalView(context: Context) : View(context) {
             if (batchDepth > 0) batchDepth--
             if (batchDepth == 0 && pendingSync) syncCommitted()
             updateSelection()
-            return true
+            return batchDepth > 0
         }
 
         override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
@@ -1271,7 +1292,9 @@ class NativeTerminalView(context: Context) : View(context) {
         }
 
         private fun updateSelection() {
-            if (!isAttachedToWindow || connection !== this) return
+            // Publish one consistent text/selection context after the outermost batch.
+            if (batchDepth > 0 || !isAttachedToWindow || connection !== this) return
+            extractedTextRequest?.let { inputMethodManager.updateExtractedText(this@NativeTerminalView, it.token, extractedText(it)) }
             inputMethodManager.updateSelection(this@NativeTerminalView, Selection.getSelectionStart(buffer), Selection.getSelectionEnd(buffer), getComposingSpanStart(buffer), getComposingSpanEnd(buffer))
         }
     }
