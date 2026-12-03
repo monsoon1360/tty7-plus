@@ -848,6 +848,39 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsRestoreLastLayoutDesc => {
             "起動時に前回のタブ、分割、ディレクトリを復元します"
         }
+        L10nKey::SettingsCodexQuota => "Codex の残量を表示",
+        L10nKey::SettingsDroidQuota => "Droid の残量を表示",
+        L10nKey::SettingsAgentQuota => "サブスクリプション残量",
+        L10nKey::SettingsAgentQuotaDesc => {
+            "各期間の残量を表示します。トレイメニューでリセット時刻と追加枠を確認できます。"
+        }
+        L10nKey::QuotaMonthly => "月間",
+        L10nKey::QuotaWeekly => "週間",
+        L10nKey::QuotaPrimary => "主期間",
+        L10nKey::QuotaSecondary => "副期間",
+        L10nKey::QuotaDays => "{n} 日",
+        L10nKey::QuotaHours => "{n} 時間",
+        L10nKey::QuotaMinutes => "{n} 分",
+        L10nKey::QuotaRemaining => "残り {value}",
+        L10nKey::QuotaResetAt => "{time} にリセット",
+        L10nKey::QuotaBrowserLogin => "ブラウザーでログイン",
+        L10nKey::QuotaLoginNeeded => "設定でアカウントを接続してください。",
+        L10nKey::QuotaRejected => "認証が失効または拒否されました。もう一度ログインしてください。",
+        L10nKey::QuotaConnecting => "接続中…",
+        L10nKey::QuotaWaiting => "ブラウザーで認証を完了してください。",
+        L10nKey::QuotaConnected => "接続済み",
+        L10nKey::QuotaDisconnected => "切断しました",
+        L10nKey::QuotaTimedOut => "時間切れです。もう一度お試しください。",
+        L10nKey::QuotaCodexMissing => "Codex CLI をインストールしてください。",
+        L10nKey::QuotaCodexHint => {
+            "有効にするとローカルの Codex ログインを使います。別途ブラウザーでログインすることもできます。"
+        }
+        L10nKey::QuotaDroidHint => {
+            "ブラウザーで Factory にログインしてデバイスを承認してください。"
+        }
+        L10nKey::QuotaNoOrganization => "この Factory アカウントには利用枠を確認できる組織がありません。",
+        L10nKey::QuotaNoData => "残量を取得できません",
+        L10nKey::QuotaUnlimited => "無制限",
         L10nKey::SettingsShowTrayIcon => "システムトレイアイコンを表示",
         L10nKey::SettingsShowTrayIconDesc => "エージェントの入力待ちを通知",
         L10nKey::SettingsTabs => "タブ",

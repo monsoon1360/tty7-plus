@@ -7,6 +7,8 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 pub(super) struct Backend {
     tray: TrayIcon,
+    #[cfg(target_os = "macos")]
+    quota_bars: Vec<super::quota::QuotaBars>,
     #[cfg(not(target_os = "macos"))]
     attention: bool,
 }
@@ -23,7 +25,7 @@ impl Backend {
         }));
 
         #[cfg(target_os = "macos")]
-        let img = icon::render()?;
+        let img = icon::render(&[])?;
         #[cfg(not(target_os = "macos"))]
         let img = icon::render(false)?;
         let icon = Icon::from_rgba(img.data, img.width, img.height).ok()?;
@@ -42,26 +44,27 @@ impl Backend {
             }
         };
 
-        #[cfg(target_os = "macos")]
-        if let Some(status_item) = tray.ns_status_item() {
-            if let Some(mtm) = objc2::MainThreadMarker::new() {
-                if let Some(button) = status_item.button(mtm) {
-                    if let Some(nsimage) = button.image() {
-                        let target_h: f64 = 22.0;
-                        let aspect = nsimage.size().width / nsimage.size().height;
-                        nsimage.setSize(objc2_foundation::NSSize::new(target_h * aspect, target_h));
-                    }
-                }
-            }
-        }
         Some(Self {
             tray,
+            #[cfg(target_os = "macos")]
+            quota_bars: Vec::new(),
             #[cfg(not(target_os = "macos"))]
             attention: false,
         })
     }
 
     pub(super) fn update(&mut self, snap: &TraySnapshot) {
+        #[cfg(target_os = "macos")]
+        if self.quota_bars != snap.quota_bars
+            && let Some(img) = icon::render(&snap.quota_bars)
+            && let Ok(icon) = Icon::from_rgba(img.data, img.width, img.height)
+            && self
+                .tray
+                .set_icon_with_as_template(Some(icon), true)
+                .is_ok()
+        {
+            self.quota_bars.clone_from(&snap.quota_bars);
+        }
         self.tray.set_menu(Some(Box::new(build_menu(snap))));
         let _ = self.tray.set_tooltip(Some(snap.tooltip()));
         #[cfg(not(target_os = "macos"))]
@@ -89,12 +92,14 @@ fn build_menu(snap: &TraySnapshot) -> Menu {
 
 fn append(menu: &Menu, item: &SpecItem) {
     let appended = match item {
+        SpecItem::Info(label) => menu.append(&MenuItem::new(label, false, None)),
         SpecItem::Item { .. } => menu.append(leaf_item(item).as_ref()),
         SpecItem::Separator => menu.append(&PredefinedMenuItem::separator()),
         SpecItem::Submenu { label, items } => {
             let sub = Submenu::new(label, true);
             for child in items {
                 let child: Box<dyn IsMenuItem> = match child {
+                    SpecItem::Info(label) => Box::new(MenuItem::new(label, false, None)),
                     SpecItem::Item { .. } => leaf_item(child),
                     _ => Box::new(PredefinedMenuItem::separator()),
                 };

@@ -740,6 +740,37 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsRememberWindowSizeDesc => "按上次退出时的大小和位置打开窗口。",
         L10nKey::SettingsRestoreLastLayout => "恢复上次布局",
         L10nKey::SettingsRestoreLastLayoutDesc => "启动时恢复上次的标签页、分屏和目录。",
+        L10nKey::SettingsCodexQuota => "显示 Codex 剩余额度",
+        L10nKey::SettingsDroidQuota => "显示 Droid 剩余额度",
+        L10nKey::SettingsAgentQuota => "订阅剩余额度",
+        L10nKey::SettingsAgentQuotaDesc => {
+            "状态栏显示每个周期的剩余额度。点击图标可查看重置时间和额外额度。"
+        }
+        L10nKey::QuotaMonthly => "月额度",
+        L10nKey::QuotaWeekly => "周额度",
+        L10nKey::QuotaPrimary => "主周期",
+        L10nKey::QuotaSecondary => "次周期",
+        L10nKey::QuotaDays => "{n} 天",
+        L10nKey::QuotaHours => "{n} 小时",
+        L10nKey::QuotaMinutes => "{n} 分钟",
+        L10nKey::QuotaRemaining => "剩余 {value}",
+        L10nKey::QuotaResetAt => "{time} 重置",
+        L10nKey::QuotaBrowserLogin => "浏览器登录",
+        L10nKey::QuotaLoginNeeded => "请在设置中连接账号。",
+        L10nKey::QuotaRejected => "授权已失效或被拒绝，请重新登录。",
+        L10nKey::QuotaConnecting => "正在连接账号…",
+        L10nKey::QuotaWaiting => "请在浏览器中完成授权。",
+        L10nKey::QuotaConnected => "账号已连接",
+        L10nKey::QuotaDisconnected => "已断开连接",
+        L10nKey::QuotaTimedOut => "连接超时，请重试。",
+        L10nKey::QuotaCodexMissing => "请先安装 Codex CLI，再连接账号。",
+        L10nKey::QuotaCodexHint => {
+            "打开开关可沿用本机 Codex 登录。也可在浏览器中单独登录另一个账号。"
+        }
+        L10nKey::QuotaDroidHint => "在浏览器中登录 Factory 并确认设备授权。",
+        L10nKey::QuotaNoOrganization => "此 Factory 账号没有可查询额度的组织。",
+        L10nKey::QuotaNoData => "额度暂不可用",
+        L10nKey::QuotaUnlimited => "不限量",
         L10nKey::SettingsShowTrayIcon => "显示托盘图标",
         L10nKey::SettingsShowTrayIconDesc => "agent 等待输入时提醒，可跳到对应窗格。",
         L10nKey::SettingsTabs => "标签页",

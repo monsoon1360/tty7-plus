@@ -3224,7 +3224,11 @@ impl Tty7App {
             // all, which is not a question one window's tab list can answer.
             LayoutDelta::WorkspaceDeleted => true,
             LayoutDelta::ActiveTabChanged { tab } => {
-                if let Some(index) = index_of(&self.tabs, *tab) {
+                // The daemon counts editor sessions when picking a successor
+                // to a closed tab. Keep the GUI's terminal selection in that case.
+                if let Some(index) = index_of(&self.tabs, *tab)
+                    && !self.is_external_editor_tab(index, cx)
+                {
                     self.activate_from_delta(index, window, cx);
                 }
                 true
@@ -3241,11 +3245,7 @@ impl Tty7App {
             }
             LayoutDelta::TabClosed { tab } => {
                 if let Some(index) = index_of(&self.tabs, *tab) {
-                    let active_id = self.tabs.get(self.active).map(|t| t.tree_id.get());
-                    self.tabs.remove(index);
-                    self.active = active_id
-                        .and_then(|id| index_of(&self.tabs, id))
-                        .unwrap_or_else(|| index.min(self.tabs.len().saturating_sub(1)));
+                    self.remove_closed_tab(index, cx);
                     self.maximized = None;
                     self.wake_active_if_asleep(window, cx);
                     self.focus_active(window, cx);

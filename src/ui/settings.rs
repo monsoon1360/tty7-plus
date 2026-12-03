@@ -674,6 +674,16 @@ fn settings_search_entries() -> &'static [SearchEntry] {
         },
         SearchEntry {
             section: Agents,
+            title: SettingsCodexQuota,
+            keywords: QuotaBrowserLogin,
+        },
+        SearchEntry {
+            section: Agents,
+            title: SettingsDroidQuota,
+            keywords: QuotaBrowserLogin,
+        },
+        SearchEntry {
+            section: Agents,
             title: SettingsAgentCodex,
             keywords: SettingsSearchCodexKeywords,
         },
@@ -960,6 +970,8 @@ impl SearchEntry {
             L10nKey::SettingsTerminalBell => "bell",
             L10nKey::SettingsRestoreLastLayout => "restore_session",
             L10nKey::SettingsPerPaneHistory => "per_pane_history",
+            L10nKey::SettingsCodexQuota => "show_codex_quota",
+            L10nKey::SettingsDroidQuota => "show_droid_quota",
             L10nKey::SettingsShowTrayIcon => "show_tray_icon",
             L10nKey::SettingsOptionAsMeta => "macos_option_as_alt",
             L10nKey::SettingsHideMouseWhileTyping => "mouse_hide_while_typing",
@@ -1081,6 +1093,8 @@ impl SearchEntry {
             L10nKey::SettingsStartupWindow => t(L10nKey::SettingsStartupWindowDesc),
             L10nKey::SettingsRememberWindowSize => t(L10nKey::SettingsRememberWindowSizeDesc),
             L10nKey::SettingsRestoreLastLayout => t(L10nKey::SettingsRestoreLastLayoutDesc),
+            L10nKey::SettingsCodexQuota => t(L10nKey::SettingsAgentQuotaDesc),
+            L10nKey::SettingsDroidQuota => t(L10nKey::SettingsAgentQuotaDesc),
             L10nKey::SettingsShowTrayIcon => t(L10nKey::SettingsShowTrayIconDesc),
             L10nKey::SettingsNewTabPosition => t(L10nKey::SettingsNewTabPositionDesc),
             L10nKey::SettingsConfirmClose => t(L10nKey::SettingsConfirmCloseDesc),
@@ -1175,6 +1189,8 @@ impl SearchEntry {
             L10nKey::SettingsTerminalBell => cfg.bell != defaults.bell,
             L10nKey::SettingsRestoreLastLayout => cfg.restore_session != defaults.restore_session,
             L10nKey::SettingsPerPaneHistory => cfg.per_pane_history != defaults.per_pane_history,
+            L10nKey::SettingsCodexQuota => cfg.show_codex_quota != defaults.show_codex_quota,
+            L10nKey::SettingsDroidQuota => cfg.show_droid_quota != defaults.show_droid_quota,
             L10nKey::SettingsShowTrayIcon => cfg.show_tray_icon != defaults.show_tray_icon,
             L10nKey::SettingsOptionAsMeta => {
                 cfg.macos_option_as_alt != defaults.macos_option_as_alt
@@ -1445,6 +1461,8 @@ pub(crate) struct SettingsState {
     pub(crate) agent_hooks_states: AgentHooksView,
     pub(crate) agent_hooks_seq: u64,
     pub(crate) agent_hooks_note: Option<(crate::core::agent_hooks::HookAgent, String)>,
+    pub(crate) quota_tasks: [Option<gpui::Task<()>>; 2],
+    pub(crate) quota_note: [Option<String>; 2],
     pub(crate) agent_query: Entity<InputState>,
     pub(crate) agent_list_scroll: gpui::ScrollHandle,
     /// Every agent, not just the ones installed on the selected machine.

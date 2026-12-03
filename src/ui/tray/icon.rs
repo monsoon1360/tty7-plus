@@ -7,13 +7,9 @@ pub(super) struct RgbaImage {
     pub height: u32,
 }
 
-#[cfg(target_os = "macos")]
-const GLYPH_SVG: &[u8] = include_bytes!("../../../assets/tray.svg");
 #[cfg(not(target_os = "macos"))]
 const GLYPH_SVG: &[u8] = include_bytes!("../../../assets/app-icon.svg");
 
-#[cfg(target_os = "macos")]
-const SIZE: u32 = 36;
 #[cfg(not(target_os = "macos"))]
 const SIZE: u32 = 32;
 
@@ -21,10 +17,66 @@ const SIZE: u32 = 32;
 const AMBER: (u8, u8, u8) = (0xF5, 0x9E, 0x0B);
 
 #[cfg(target_os = "macos")]
-pub(super) fn render() -> Option<RgbaImage> {
-    let tree = usvg::Tree::from_data(GLYPH_SVG, &usvg::Options::default()).ok()?;
-    let mut pixmap = tiny_skia::Pixmap::new(SIZE, SIZE)?;
-    resvg::render(&tree, fit_center(&tree, SIZE), &mut pixmap.as_mut());
+pub(super) fn render(groups: &[super::quota::QuotaBars]) -> Option<RgbaImage> {
+    use crate::core::agent_quota::{Provider, Remaining};
+    use std::fmt::Write;
+
+    // tray-icon sizes images to 18 points tall. Draw in points, then rasterize at 2×.
+    let mut shapes = format!(
+        r#"<g transform="translate(0 -2) scale({})">{}</g>"#,
+        22.0 / 96.0,
+        include_str!("../../../assets/tray.svg")
+    );
+    let mut x = 22;
+    for group in groups {
+        let mark = match group.provider {
+            Provider::Codex => include_str!("../../../assets/icons/agents/codex.svg"),
+            Provider::Droid => include_str!("../../../assets/icons/agents/droid.svg"),
+        };
+        x += 4;
+        write!(
+            shapes,
+            r#"<g transform="translate({x} 3) scale(.5)">{mark}</g>"#
+        )
+        .ok()?;
+        x += 12 + 2;
+        if group.values.is_empty() {
+            write!(
+                shapes,
+                r#"<rect x="{x}" y="8" width="5" height="2" rx="1" opacity=".55"/>"#
+            )
+            .ok()?;
+            x += 5;
+            continue;
+        }
+        for (i, value) in group.values.iter().enumerate() {
+            if i > 0 {
+                x += 2;
+            }
+            match value {
+                Remaining::Percent(percent) => {
+                    let height = 12.0 * f32::from(*percent) / 100.0;
+                    let top = 15.0 - height;
+                    write!(shapes, r##"<g transform="translate({x} 0)" clip-path="url(#bar)"><rect y="3" width="3" height="12" opacity=".28"/><rect y="{top}" width="3" height="{height}"/></g>"##).ok()?;
+                    x += 3;
+                }
+                Remaining::Unlimited => {
+                    write!(shapes, r#"<path transform="translate({x} 9)" d="M4 0 C2 -3.5 .6 -2.5 .6 0 S2 3.5 4 0 S7.4 -2.5 7.4 0 S6 3.5 4 0" fill="none" stroke="black" stroke-width="1.15"/>"#).ok()?;
+                    x += 8;
+                }
+            }
+        }
+    }
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{x}" height="18"><defs><clipPath id="bar"><rect y="3" width="3" height="12" rx="1.5"/></clipPath></defs>{shapes}</svg>"#
+    );
+    let tree = usvg::Tree::from_data(svg.as_bytes(), &usvg::Options::default()).ok()?;
+    let mut pixmap = tiny_skia::Pixmap::new(x * 2, 36)?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(2., 2.),
+        &mut pixmap.as_mut(),
+    );
     Some(to_rgba(&pixmap))
 }
 
@@ -263,11 +315,38 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn render_produces_template_glyph() {
-        let img = render().unwrap();
-        assert_eq!((img.width, img.height), (SIZE, SIZE));
-        assert_eq!(img.data.len(), (SIZE * SIZE * 4) as usize);
+        let img = render(&[]).unwrap();
+        assert_eq!((img.width, img.height), (44, 36));
+        assert_eq!(img.data.len(), (44 * 36 * 4) as usize);
         let covered = img.data.chunks_exact(4).filter(|p| p[3] > 0).count();
         assert!(covered > 0, "icon rendered fully transparent");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn compact_quota_bars_fill_from_the_bottom() {
+        use crate::core::agent_quota::{Provider, Remaining::Percent};
+        use crate::ui::tray::quota::QuotaBars;
+
+        let img = render(&[
+            QuotaBars {
+                provider: Provider::Codex,
+                values: vec![Percent(93)],
+            },
+            QuotaBars {
+                provider: Provider::Droid,
+                values: vec![Percent(88), Percent(27), Percent(80)],
+            },
+        ])
+        .unwrap();
+        assert_eq!((img.width / 2, img.height / 2), (74, 18));
+        let alpha = |x: usize, y: usize| img.data[(y * img.width as usize + x) * 4 + 3];
+        // The middle Droid track has 27% left. Both neighbours remain mostly full.
+        assert!(alpha(125, 18) > 240);
+        assert!((50..100).contains(&alpha(135, 18)));
+        assert!(alpha(135, 27) > 240);
+        assert!(alpha(145, 18) > 240);
+        assert!(alpha(140, 18) == 0);
     }
 
     #[cfg(not(target_os = "macos"))]

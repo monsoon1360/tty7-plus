@@ -64,7 +64,11 @@ impl ksni::Tray for SniTray {
     }
 
     fn title(&self) -> String {
-        "tty7".into()
+        if self.snap.quota_title.is_empty() {
+            "tty7".into()
+        } else {
+            self.snap.quota_title.clone()
+        }
     }
 
     fn status(&self) -> ksni::Status {
@@ -131,6 +135,12 @@ fn translate(item: SpecItem) -> ksni::MenuItem<SniTray> {
             label,
             checked,
             activate: Box::new(move |tray: &mut SniTray| tray.send(&id)),
+            ..Default::default()
+        }
+        .into(),
+        SpecItem::Info(label) => ksni::menu::StandardItem {
+            label,
+            enabled: false,
             ..Default::default()
         }
         .into(),

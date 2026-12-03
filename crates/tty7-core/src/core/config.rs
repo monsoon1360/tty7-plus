@@ -334,6 +334,10 @@ pub struct Config {
     pub confirm_close: ConfirmClose,
     #[serde(default = "default_true")]
     pub show_tray_icon: bool,
+    #[serde(default)]
+    pub show_codex_quota: bool,
+    #[serde(default)]
+    pub show_droid_quota: bool,
     #[serde(default, deserialize_with = "de_lenient")]
     pub bell: BellMode,
     /// Whether tty7 edits the shell prompt itself. On by default: the inline
@@ -850,6 +854,8 @@ impl Default for Config {
             restore_session: true,
             confirm_close: ConfirmClose::WhenBusy,
             show_tray_icon: true,
+            show_codex_quota: false,
+            show_droid_quota: false,
             bell: BellMode::Visual,
             prompt_editor: true,
             tab_completion: true,

@@ -894,6 +894,37 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsRestoreLastLayoutDesc => {
             "Открывать вкладки, панели и папки прошлого сеанса."
         }
+        L10nKey::SettingsCodexQuota => "Показывать остаток квоты Codex",
+        L10nKey::SettingsDroidQuota => "Показывать остаток квоты Droid",
+        L10nKey::SettingsAgentQuota => "Остаток квоты подписки",
+        L10nKey::SettingsAgentQuotaDesc => {
+            "Показывает остаток для каждого периода. В меню трея доступны время сброса и дополнительные квоты."
+        }
+        L10nKey::QuotaMonthly => "Месяц",
+        L10nKey::QuotaWeekly => "Неделя",
+        L10nKey::QuotaPrimary => "Основной период",
+        L10nKey::QuotaSecondary => "Второй период",
+        L10nKey::QuotaDays => "{n} дн.",
+        L10nKey::QuotaHours => "{n} ч",
+        L10nKey::QuotaMinutes => "{n} мин",
+        L10nKey::QuotaRemaining => "Осталось {value}",
+        L10nKey::QuotaResetAt => "Сброс {time}",
+        L10nKey::QuotaBrowserLogin => "Войти в браузере",
+        L10nKey::QuotaLoginNeeded => "Подключите аккаунт в настройках.",
+        L10nKey::QuotaRejected => "Авторизация истекла или отклонена. Войдите снова.",
+        L10nKey::QuotaConnecting => "Подключение…",
+        L10nKey::QuotaWaiting => "Завершите авторизацию в браузере.",
+        L10nKey::QuotaConnected => "Аккаунт подключён",
+        L10nKey::QuotaDisconnected => "Отключено",
+        L10nKey::QuotaTimedOut => "Время ожидания истекло. Попробуйте ещё раз.",
+        L10nKey::QuotaCodexMissing => "Установите Codex CLI для подключения.",
+        L10nKey::QuotaCodexHint => {
+            "Включите для использования локального аккаунта Codex или войдите отдельно через браузер."
+        }
+        L10nKey::QuotaDroidHint => "Войдите в Factory и подтвердите устройство в браузере.",
+        L10nKey::QuotaNoOrganization => "У этого аккаунта Factory нет организации для учёта квоты.",
+        L10nKey::QuotaNoData => "Квота недоступна",
+        L10nKey::QuotaUnlimited => "Без ограничений",
         L10nKey::SettingsShowTrayIcon => "Значок в трее",
         L10nKey::SettingsShowTrayIconDesc => {
             "Уведомляет, когда агент ждёт ввода, и переходит к его панели."

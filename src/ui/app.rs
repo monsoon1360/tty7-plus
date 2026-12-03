@@ -5216,6 +5216,20 @@ impl Tty7App {
         self.close_tab_inner(index, false, window, cx);
     }
 
+    pub(crate) fn remove_closed_tab(&mut self, index: usize, cx: &App) {
+        self.tabs.remove(index);
+        if self.active == index {
+            // Prefer the next terminal, then the previous one. Selecting a
+            // backing tab here would bring its hidden document to the front.
+            self.active = (index..self.tabs.len())
+                .chain((0..index).rev())
+                .find(|&i| !self.is_external_editor_tab(i, cx))
+                .unwrap_or_else(|| index.min(self.tabs.len().saturating_sub(1)));
+        } else if index < self.active {
+            self.active -= 1;
+        }
+    }
+
     /// See [`Self::close_pane_inner`] for what `confirmed` carries.
     fn close_tab_inner(
         &mut self,
@@ -5287,7 +5301,7 @@ impl Tty7App {
         } {
             kill_pane_off_thread(route, pane, cx);
         }
-        self.tabs.remove(index);
+        self.remove_closed_tab(index, cx);
         // Only losing the renaming tab itself ends the rename — closing an
         // unrelated tab must not throw the half-typed name away (#598).
         if self
@@ -5296,13 +5310,6 @@ impl Tty7App {
             .is_some_and(|r| !self.tabs.iter().any(|t| t.tree_id.get() == r.tab))
         {
             self.renaming = None;
-        }
-        if self.tabs.is_empty() {
-            self.active = 0;
-        } else if self.active >= self.tabs.len() {
-            self.active = self.tabs.len() - 1;
-        } else if index < self.active {
-            self.active -= 1;
         }
         self.wake_active_if_asleep(window, cx);
         self.focus_active(window, cx);
@@ -6866,6 +6873,12 @@ impl Tty7App {
             L10nKey::SettingsPerPaneHistory => {
                 self.set_per_pane_history(defaults.per_pane_history, cx)
             }
+            L10nKey::SettingsCodexQuota => {
+                self.update_config(cx, |cfg| cfg.show_codex_quota = defaults.show_codex_quota)
+            }
+            L10nKey::SettingsDroidQuota => {
+                self.update_config(cx, |cfg| cfg.show_droid_quota = defaults.show_droid_quota)
+            }
             L10nKey::SettingsShowTrayIcon => self.set_show_tray_icon(defaults.show_tray_icon, cx),
             L10nKey::SettingsOptionAsMeta => {
                 self.set_macos_option_as_alt(defaults.macos_option_as_alt, cx)
@@ -7264,6 +7277,8 @@ impl Tty7App {
             agent_hooks_states: crate::ui::settings::AgentHooksView::Loading,
             agent_hooks_seq: 0,
             agent_hooks_note: None,
+            quota_tasks: [None, None],
+            quota_note: [None, None],
             agent_query,
             agent_list_scroll: gpui::ScrollHandle::new(),
             agent_show_all: false,

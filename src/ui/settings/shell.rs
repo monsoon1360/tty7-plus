@@ -1462,6 +1462,7 @@ impl Tty7App {
                     self.render_ssh_connection_rows(cx);
                 }
                 SettingsSection::Agents => {
+                    self.render_quota_group(cx);
                     self.render_command_line_rows(cx);
                 }
                 SettingsSection::Ai => {

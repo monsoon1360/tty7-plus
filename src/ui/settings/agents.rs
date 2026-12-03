@@ -2,6 +2,7 @@
 //! sidebar, per machine, and the `tty7` command on PATH.
 
 use crate::core::agent_hooks::{HookAgent, HooksState};
+use crate::core::agent_quota::{BrowserLogin, PROVIDERS, Provider};
 
 use super::kit::{self, BtnKind, Tk, fs};
 use super::shell::MenuEntry;
@@ -41,10 +42,174 @@ impl Tty7App {
     pub(crate) fn render_settings_agents(&self, cx: &mut Context<Self>) -> AnyElement {
         Self::settings_page([
             self.render_agent_hooks_group(cx),
+            self.render_quota_group(cx),
             self.render_command_line_rows(cx),
         ])
     }
 
+    pub(super) fn render_quota_group(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(state) = self.active_settings() else {
+            return div().into_any_element();
+        };
+        let rows = PROVIDERS.map(|p| {
+            let i = p as usize;
+            let name = p.name();
+            let busy = state.quota_tasks[i].is_some();
+            let switch = self.settings_switch(
+                name,
+                p.visible(cx.global::<Config>()),
+                cx,
+                move |this, on, window, cx| {
+                    if on {
+                        this.connect_quota(p, true, window, cx);
+                    } else {
+                        this.cancel_quota(p, cx);
+                        this.update_config(cx, |cfg| p.set_visible(cfg, false));
+                    }
+                },
+            );
+            let connect = self.settings_button(
+                ("connect-quota", i),
+                t(if busy {
+                    L10nKey::Cancel
+                } else {
+                    L10nKey::QuotaBrowserLogin
+                }),
+                cx,
+                move |this, window, cx| {
+                    if busy {
+                        this.cancel_quota(p, cx)
+                    } else {
+                        this.connect_quota(p, false, window, cx)
+                    }
+                },
+            );
+            let disconnect = self
+                .settings_button(
+                    ("disconnect-quota", i),
+                    t(L10nKey::SwitcherDisconnect),
+                    cx,
+                    move |this, window, cx| this.disconnect_quota(p, window, cx),
+                )
+                .disabled(busy);
+            let controls = h_flex()
+                .gap(px(6.))
+                .items_center()
+                .child(connect)
+                .child(disconnect)
+                .child(switch);
+            let desc = state.quota_note[i].as_deref().unwrap_or(t(match p {
+                Provider::Codex => L10nKey::QuotaCodexHint,
+                Provider::Droid => L10nKey::QuotaDroidHint,
+            }));
+            let title = match p {
+                Provider::Codex => L10nKey::SettingsCodexQuota,
+                Provider::Droid => L10nKey::SettingsDroidQuota,
+            };
+            self.settings_row(t(title), desc, controls.into_any_element(), cx)
+                .into_any_element()
+        });
+        self.settings_group(
+            Some(t(L10nKey::SettingsAgentQuota)),
+            Some(t(L10nKey::SettingsAgentQuotaDesc).into()),
+            rows,
+            cx,
+        )
+    }
+
+    fn cancel_quota(&mut self, p: Provider, cx: &mut Context<Self>) {
+        if let Some(s) = self.active_settings_mut() {
+            s.quota_tasks[p as usize] = None;
+            s.quota_note[p as usize] = None;
+        }
+        cx.notify();
+    }
+    fn connect_quota(
+        &mut self,
+        p: Provider,
+        reuse: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let i = p as usize;
+        let Some(s) = self.active_settings_mut() else {
+            return;
+        };
+        if s.quota_tasks[i].is_some() {
+            return;
+        }
+        s.quota_note[i] = Some(t(L10nKey::QuotaConnecting).into());
+        let http = cx.http_client();
+        s.quota_tasks[i] = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = async {
+                if reuse {
+                    match p.fetch(http.clone()).await {
+                        Ok(_) => return Ok(()),
+                        Err(L10nKey::QuotaLoginNeeded | L10nKey::QuotaRejected) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                let login = BrowserLogin::begin(p, http.as_ref()).await?;
+                this.update_in(cx, |this, _, cx| {
+                    cx.open_url(&login.url);
+                    if let Some(s) = this.active_settings_mut() {
+                        let waiting = t(L10nKey::QuotaWaiting);
+                        s.quota_note[i] = Some(match login.user_code() {
+                            Some(code) => format!("{waiting}  {code}"),
+                            None => waiting.into(),
+                        });
+                    }
+                    cx.notify();
+                })
+                .map_err(|_| L10nKey::QuotaRejected)?;
+                login.finish(http.as_ref()).await
+            }
+            .await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.finish_quota_change(p, true, result, cx)
+            });
+        }));
+        cx.notify();
+    }
+    fn disconnect_quota(&mut self, p: Provider, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.active_settings_mut() else {
+            return;
+        };
+        let i = p as usize;
+        if s.quota_tasks[i].is_some() {
+            return;
+        }
+        s.quota_tasks[i] = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = p.disconnect().await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.finish_quota_change(p, false, result, cx)
+            });
+        }));
+        cx.notify();
+    }
+    fn finish_quota_change(
+        &mut self,
+        p: Provider,
+        connected: bool,
+        result: Result<(), L10nKey>,
+        cx: &mut Context<Self>,
+    ) {
+        if result.is_ok() {
+            self.update_config(cx, |cfg| p.set_visible(cfg, connected));
+        }
+        if let Some(s) = self.active_settings_mut() {
+            s.quota_tasks[p as usize] = None;
+            s.quota_note[p as usize] = Some(
+                t(result.err().unwrap_or(if connected {
+                    L10nKey::QuotaConnected
+                } else {
+                    L10nKey::QuotaDisconnected
+                }))
+                .to_owned(),
+            );
+        }
+        cx.notify();
+    }
     pub(crate) fn render_command_line_rows(&self, cx: &mut Context<Self>) -> AnyElement {
         let on = cx.global::<Config>().install_cli_on_path;
         let control = self.settings_switch("install-cli-on-path", on, cx, |this, on, _, cx| {

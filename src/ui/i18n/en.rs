@@ -839,6 +839,37 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsRestoreLastLayoutDesc => {
             "Reopen last session's tabs, splits and directories."
         }
+        L10nKey::SettingsCodexQuota => "Show Codex quota",
+        L10nKey::SettingsDroidQuota => "Show Droid quota",
+        L10nKey::SettingsAgentQuota => "Subscription quota",
+        L10nKey::SettingsAgentQuotaDesc => {
+            "Show remaining quota for each window. Open the tray menu for reset times and additional pools."
+        }
+        L10nKey::QuotaMonthly => "Monthly",
+        L10nKey::QuotaWeekly => "Weekly",
+        L10nKey::QuotaPrimary => "Primary",
+        L10nKey::QuotaSecondary => "Secondary",
+        L10nKey::QuotaDays => "{n} days",
+        L10nKey::QuotaHours => "{n} hours",
+        L10nKey::QuotaMinutes => "{n} minutes",
+        L10nKey::QuotaRemaining => "{value} remaining",
+        L10nKey::QuotaResetAt => "Resets {time}",
+        L10nKey::QuotaBrowserLogin => "Sign in with browser",
+        L10nKey::QuotaLoginNeeded => "Connect your account in Settings.",
+        L10nKey::QuotaRejected => "Authorization expired or was denied. Sign in again.",
+        L10nKey::QuotaConnecting => "Connecting…",
+        L10nKey::QuotaWaiting => "Complete authorization in your browser.",
+        L10nKey::QuotaConnected => "Account connected",
+        L10nKey::QuotaDisconnected => "Disconnected",
+        L10nKey::QuotaTimedOut => "Connection timed out. Try again.",
+        L10nKey::QuotaCodexMissing => "Install the Codex CLI to connect your account.",
+        L10nKey::QuotaCodexHint => {
+            "Enable to use your local Codex login, or sign in separately in the browser."
+        }
+        L10nKey::QuotaDroidHint => "Sign in to Factory and approve the device in your browser.",
+        L10nKey::QuotaNoOrganization => "This Factory account has no organization for billing.",
+        L10nKey::QuotaNoData => "Quota unavailable",
+        L10nKey::QuotaUnlimited => "Unlimited",
         L10nKey::SettingsShowTrayIcon => "Show tray icon",
         L10nKey::SettingsShowTrayIconDesc => "Alerts when an agent needs input; jumps to its pane.",
         L10nKey::SettingsTabs => "Tabs",

@@ -1002,6 +1002,64 @@ mod gpui_tests {
     }
 
     #[gpui::test]
+    fn closing_the_third_terminal_keeps_the_previous_editor_hidden(cx: &mut TestAppContext) {
+        use crate::ui::code_editor::ExternalEditorTab;
+        let (app, mut vcx) = window_with(cx, 1440., 4);
+        app.update_in(&mut vcx, |app, window, cx| {
+            let owner = app.tabs[1].tree_id.get();
+            let editor = app.tabs[3].tree_id.get();
+            app.external_editor_tabs.push(ExternalEditorTab {
+                path: "/project/ai/AGENTS.md".into(),
+                tab: editor,
+                terminal: Some(owner),
+                program: "hx".into(),
+            });
+            app.activate(1, window, cx);
+            app.select_external_editor(editor, window, cx);
+            app.toggle_code_panel(window, cx);
+            assert!(!app.code_panel_visible());
+            app.activate(2, window, cx);
+            app.close_tab(2, window, cx);
+        });
+        vcx.run_until_parked();
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert_eq!(app.tabs.len(), 3);
+            assert_eq!(app.active, 1);
+            assert_eq!(app.external_editor_index(), Some(2));
+            assert!(!app.code_panel_visible());
+            assert!(app.tabs[1].pane.focused_leaf(window, cx).is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn a_synced_close_skips_the_editor_and_selects_the_next_terminal(cx: &mut TestAppContext) {
+        use crate::ui::code_editor::ExternalEditorTab;
+        use tty7_core::core::machine::LayoutDelta;
+        let (app, mut vcx) = window_with(cx, 1440., 4);
+        let next = app.update_in(&mut vcx, |app, window, cx| {
+            let owner = app.tabs[0].tree_id.get();
+            let closed = app.tabs[1].tree_id.get();
+            let editor = app.tabs[2].tree_id.get();
+            let next = app.tabs[3].tree_id.get();
+            app.external_editor_tabs.push(ExternalEditorTab {
+                path: "/project/file.rs".into(),
+                tab: editor,
+                terminal: Some(owner),
+                program: "hx".into(),
+            });
+            app.activate(1, window, cx);
+            app.apply_layout_delta(&LayoutDelta::TabClosed { tab: closed }, window, cx);
+            app.apply_layout_delta(&LayoutDelta::ActiveTabChanged { tab: editor }, window, cx);
+            next
+        });
+        vcx.run_until_parked();
+        app.update_in(&mut vcx, |app, _, _| {
+            assert_eq!(app.tabs[app.active].tree_id.get(), next);
+            assert!(!app.code_panel_visible());
+        });
+    }
+
+    #[gpui::test]
     fn legacy_selected_editor_is_reseated_in_the_document_region(cx: &mut TestAppContext) {
         use crate::ui::code_editor::ExternalEditorTab;
         let (app, mut vcx) = window_with(cx, 1440., 2);

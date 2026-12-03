@@ -1,4 +1,6 @@
 mod icon;
+mod quota;
+use crate::core::agent_quota::PROVIDERS;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod native;
 #[cfg(target_os = "linux")]
@@ -155,6 +157,9 @@ pub(crate) fn reveal_pane(leaf_id: u64, cx: &mut App) {
 pub(crate) struct TraySnapshot {
     pub agents: Vec<AgentRow>,
     pub notify_mode: NotifyMode,
+    quota_title: String,
+    quota_bars: Vec<quota::QuotaBars>,
+    quota_sections: Vec<(String, Vec<String>)>,
 }
 
 impl TraySnapshot {
@@ -184,18 +189,24 @@ impl TraySnapshot {
                 parts.push(format!("{n} {word}"));
             }
         }
-        if parts.is_empty() {
+        let summary = if parts.is_empty() {
             "tty7".to_string()
         } else {
             crate::ui::i18n::t_fmt(
                 L10nKey::TrayTooltipAgents,
                 &[("parts", &parts.join(t(L10nKey::TrayAgentSep)))],
             )
+        };
+        if self.quota_sections.is_empty() {
+            summary
+        } else {
+            format!("{summary}\n{}", self.quota_title)
         }
     }
 }
 
 pub(crate) enum SpecItem {
+    Info(String),
     Item {
         id: String,
         label: String,
@@ -217,6 +228,15 @@ pub(crate) fn menu_spec(snap: &TraySnapshot) -> Vec<SpecItem> {
         avatar: None,
     };
     let mut items = vec![item("show", t(L10nKey::TrayShowTty7)), SpecItem::Separator];
+    for (name, lines) in &snap.quota_sections {
+        items.push(SpecItem::Submenu {
+            label: name.clone(),
+            items: lines.iter().cloned().map(SpecItem::Info).collect(),
+        });
+    }
+    if !snap.quota_sections.is_empty() {
+        items.push(SpecItem::Separator);
+    }
     for a in &snap.agents {
         let state = match a.status {
             AgentStatus::Waiting => {
@@ -309,6 +329,7 @@ mod tests {
                 waited: None,
             }],
             notify_mode: NotifyMode::Unfocused,
+            ..Default::default()
         }
     }
 
@@ -402,7 +423,7 @@ mod tests {
                         action_from_id(id).is_some(),
                         "menu item {label:?} has undecodable id {id:?}"
                     ),
-                    SpecItem::Separator => {}
+                    SpecItem::Separator | SpecItem::Info(_) => {}
                     SpecItem::Submenu { items, .. } => check(items),
                 }
             }
@@ -446,7 +467,7 @@ mod tests {
             .filter_map(|i| match i {
                 SpecItem::Item { label, .. } => Some(label.as_str()),
                 SpecItem::Submenu { label, .. } => Some(label.as_str()),
-                SpecItem::Separator => None,
+                SpecItem::Separator | SpecItem::Info(_) => None,
             })
             .collect();
         assert_eq!(
@@ -484,6 +505,7 @@ fn app_snapshot(cx: &mut App) -> TraySnapshot {
     TraySnapshot {
         agents,
         notify_mode: cx.global::<Config>().notify_on_command_finish,
+        ..Default::default()
     }
 }
 
@@ -590,11 +612,19 @@ pub(crate) fn init(cx: &mut App) {
         const RETRY_EVERY: u32 = 30;
         let mut attempts = 0u32;
         let mut cooldown = 0u32;
+        let mut polls = [None, None];
         loop {
             cx.background_executor().timer(POLL).await;
-            let (enabled, snap) =
-                cx.update(|cx| (cx.global::<Config>().show_tray_icon, app_snapshot(cx)));
+            let (enabled, selected, mut snap) = cx.update(|cx| {
+                let cfg = cx.global::<Config>();
+                (
+                    cfg.show_tray_icon,
+                    PROVIDERS.map(|p| p.visible(cfg)),
+                    app_snapshot(cx),
+                )
+            });
             if !enabled {
+                polls = [None, None];
                 backend = None;
                 shown = None;
                 attempts = 0;
@@ -628,6 +658,15 @@ pub(crate) fn init(cx: &mut App) {
                     }
                 }
                 shown = None;
+            }
+            if backend.is_some() {
+                quota::update(
+                    &mut snap,
+                    &mut polls,
+                    selected,
+                    cx.update(|cx| cx.http_client()),
+                )
+                .await;
             }
             if let Some(backend) = backend.as_mut()
                 && shown.as_ref() != Some(&snap)

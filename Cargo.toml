@@ -69,6 +69,7 @@ unicode-segmentation = "1"
 # `tty7-cli`, so this pins no new code.
 unicode-width = "0.2"
 smol.workspace = true
+time = { version = "0.3", features = ["parsing", "local-offset"] }
 smallvec.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true
