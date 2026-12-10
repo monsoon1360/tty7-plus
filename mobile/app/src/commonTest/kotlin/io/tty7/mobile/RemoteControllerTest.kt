@@ -621,6 +621,249 @@ class RemoteControllerTest {
         controller.setBackgroundMonitoring(false)
     }
 
+    @Test fun cancelingSocketCloseStillReconnectsInBackgroundAndDeliversNotifications() = runTest {
+        val platform = ControlledPlatform(listOf(approved), pending)
+        platform.socket.cancelOnClose = true
+        val controller = authenticatedController(platform)
+        platform.socket.agentUpdate("working", 10, initial = true)
+        runCurrent()
+        controller.setBackgroundMonitoring(true)
+        controller.setForeground(false)
+        // First periodic list request times out and calls remote.close(), which cancels incoming.
+        advanceTimeBy(3_001)
+        runCurrent()
+        assertTrue(platform.socket.closed)
+        assertFalse(controller.state.value.connected)
+        assertTrue(controller.state.value.connectionRequested)
+        val resumed = platform.nextSocket().apply { authenticate() }
+        advanceTimeBy(1_001)
+        runCurrent()
+        resumed.response(3, listing("done", revision = 11))
+        resumed.agentUpdate("done", 11, initial = true)
+        runCurrent()
+        assertTrue(controller.state.value.connected)
+        assertTrue(controller.state.value.agentMonitoring)
+        assertEquals(listOf("done"), platform.notifications.map { it.status })
+        controller.disconnect()
+        controller.setBackgroundMonitoring(false)
+    }
+
+    @Test fun foregroundReturnImmediatelyWakesBackedOffReconnectAndRestoresTerminal() = runTest {
+        val platform = ControlledPlatform(listOf(approved), pending)
+        val controller = authenticatedController(platform)
+        openTerminal(controller, platform.socket)
+        controller.setBackgroundMonitoring(true)
+        controller.setForeground(false)
+        runCurrent()
+        val unsub = platform.socket.encryptedMessages.last { it.optionalText("op") == "unsubscribe" }
+        platform.socket.response(unsub.getValue("id").jsonPrimitive.long, JsonNull)
+        runCurrent()
+        // Drop the socket and fail repeated background reconnect attempts until backoff reaches 30s.
+        platform.socket.close()
+        runCurrent()
+        val delays = listOf(1_000L, 2_000L, 4_000L, 8_000L, 16_000L)
+        for (wait in delays) {
+            val failing = platform.nextSocket()
+            advanceTimeBy(wait + 1)
+            runCurrent()
+            failing.close()
+            runCurrent()
+        }
+        // Now sleeping in the 30-second backoff window.
+        val beforeCount = platform.connections.size
+        advanceTimeBy(500)
+        runCurrent()
+        assertEquals(beforeCount, platform.connections.size)
+        val resumed = platform.nextSocket().apply { authenticate() }
+        controller.setForeground(true)
+        runCurrent()
+        assertEquals(beforeCount + 1, platform.connections.size, "Foreground return must wake 30s backoff immediately")
+        assertTrue(controller.state.value.connected)
+        val listReq = resumed.encryptedMessages.last { it.optionalText("op") == "list" }
+        val subReq = resumed.encryptedMessages.last { it.optionalText("op") == "subscribe" }
+        resumed.response(listReq.getValue("id").jsonPrimitive.long, listing())
+        resumed.subscribed(subReq.getValue("id").jsonPrimitive.long, "woken-after-backoff")
+        renderEmpty(controller, resumed)
+        runCurrent()
+        assertTrue(controller.state.value.terminalSynced)
+        assertNull(controller.state.value.terminalError)
+        controller.disconnect()
+        controller.setBackgroundMonitoring(false)
+        controller.setForeground(false)
+    }
+
+    @Test fun foregroundReturnDetectsHalfOpenSocketQuicklyAndRestoresTerminalWithoutPoisoningError() = runTest {
+        val platform = ControlledPlatform(listOf(approved), pending)
+        platform.socket.authenticate()
+        val controller = RemoteController(
+            platform, backgroundScope, StandardTestDispatcher(testScheduler),
+            handshakeTimeout = 10_000, requestTimeout = 15_000, foregroundProbeTimeout = 4_000,
+        ).also { it.measuredPhoneGrid(null, 40, 20) }
+        controller.setForeground(true)
+        runCurrent()
+        platform.socket.response(1, listing())
+        runCurrent()
+        openTerminal(controller, platform.socket)
+        controller.setBackgroundMonitoring(true)
+        controller.setForeground(false)
+        runCurrent()
+        val unsub = platform.socket.encryptedMessages.last { it.optionalText("op") == "unsubscribe" }
+        platform.socket.response(unsub.getValue("id").jsonPrimitive.long, JsonNull)
+        runCurrent()
+        // Socket is now half-open (connected == true, but never replies again).
+        controller.setForeground(true)
+        runCurrent()
+        assertTrue(controller.state.value.connected)
+        assertFalse(controller.state.value.terminalSynced)
+        // Must detect the half-open socket within 4s foreground probe (well before 15s requestTimeout).
+        advanceTimeBy(4_001)
+        runCurrent()
+        assertTrue(platform.socket.closed, "Half-open socket should be retired by foreground probe")
+        assertNull(controller.state.value.terminalError, "Transport timeout must not poison terminalError")
+        val resumed = platform.nextSocket().apply { authenticate() }
+        advanceTimeBy(1_001)
+        runCurrent()
+        val listReq = resumed.encryptedMessages.last { it.optionalText("op") == "list" }
+        val subReq = resumed.encryptedMessages.last { it.optionalText("op") == "subscribe" }
+        resumed.response(listReq.getValue("id").jsonPrimitive.long, listing())
+        resumed.subscribed(subReq.getValue("id").jsonPrimitive.long, "recovered-from-half-open")
+        renderEmpty(controller, resumed)
+        runCurrent()
+        assertTrue(controller.state.value.connected)
+        assertTrue(controller.state.value.terminalSynced)
+        assertNull(controller.state.value.terminalError)
+        controller.disconnect()
+        controller.setBackgroundMonitoring(false)
+        controller.setForeground(false)
+    }
+
+    @Test fun hungPlatformConnectTimesOutAndRetries() = runTest {
+        val platform = ControlledPlatform(listOf(approved), pending)
+        val gate = CompletableDeferred<Unit>()
+        platform.connectRelease = gate
+        val controller = controller(platform)
+        controller.setForeground(true)
+        runCurrent()
+        assertEquals(1, platform.connections.size)
+        advanceTimeBy(1_001)
+        runCurrent()
+        assertTrue(controller.state.value.error.orEmpty().contains("Connection timed out"))
+        assertTrue(controller.state.value.reconnecting)
+        platform.connectRelease = null
+        platform.nextSocket().authenticate()
+        advanceTimeBy(1_001)
+        runCurrent()
+        assertEquals(2, platform.connections.size)
+        assertTrue(controller.state.value.connected)
+        controller.setForeground(false)
+    }
+
+    @Test fun foregroundReturnRestartsStalledBackgroundConnectImmediately() = runTest {
+        val platform = ControlledPlatform(listOf(approved), pending)
+        val gate = CompletableDeferred<Unit>()
+        platform.connectRelease = gate
+        val controller = controller(platform)
+        controller.setBackgroundMonitoring(true)
+        runCurrent()
+        assertEquals(1, platform.connections.size)
+        assertFalse(controller.state.value.connected)
+        // Return to foreground while background connect is stalled.
+        platform.connectRelease = null
+        platform.nextSocket().authenticate()
+        controller.setForeground(true)
+        runCurrent()
+        assertEquals(2, platform.connections.size, "Foreground return should restart a stalled background connect")
+        assertTrue(controller.state.value.connected)
+        controller.disconnect()
+        controller.setBackgroundMonitoring(false)
+        controller.setForeground(false)
+    }
+
+    @Test fun subscribeTimeoutRetiresStalledSocketAndAutoReopensTerminalAfterReconnect() = runTest {
+        val platform = ControlledPlatform(listOf(approved), pending)
+        val controller = authenticatedController(platform)
+        controller.selectTerminal("workspace", pane)
+        runCurrent()
+        assertFalse(controller.state.value.terminalSynced)
+        advanceTimeBy(1_001)
+        runCurrent()
+        assertTrue(platform.socket.closed, "Timed-out subscribe must retire the stalled socket")
+        assertNull(controller.state.value.terminalError)
+        val resumed = platform.nextSocket().apply { authenticate() }
+        advanceTimeBy(1_001)
+        runCurrent()
+        val listReq = resumed.encryptedMessages.last { it.optionalText("op") == "list" }
+        val subReq = resumed.encryptedMessages.last { it.optionalText("op") == "subscribe" }
+        resumed.response(listReq.getValue("id").jsonPrimitive.long, listing())
+        resumed.subscribed(subReq.getValue("id").jsonPrimitive.long, "after-subscribe-timeout")
+        renderEmpty(controller, resumed)
+        runCurrent()
+        assertTrue(controller.state.value.connected)
+        assertTrue(controller.state.value.terminalSynced)
+        assertNull(controller.state.value.terminalError)
+        controller.setForeground(false)
+    }
+
+    @Test fun unsubscribeTimeoutRetiresStalledSocketInsteadOfBlockingNextSelection() = runTest {
+        val platform = ControlledPlatform(listOf(approved), pending)
+        val controller = authenticatedController(platform)
+        openTerminal(controller, platform.socket)
+        controller.setBackgroundMonitoring(true)
+        controller.setForeground(false)
+        runCurrent()
+        // Background unsubscribe times out on a dead socket.
+        advanceTimeBy(1_001)
+        runCurrent()
+        assertTrue(platform.socket.closed, "Timed-out unsubscribe must retire the stalled socket")
+        val resumed = platform.nextSocket().apply { authenticate() }
+        controller.setForeground(true)
+        runCurrent()
+        val listReq = resumed.encryptedMessages.last { it.optionalText("op") == "list" }
+        val subReq = resumed.encryptedMessages.last { it.optionalText("op") == "subscribe" }
+        resumed.response(listReq.getValue("id").jsonPrimitive.long, listing())
+        resumed.subscribed(subReq.getValue("id").jsonPrimitive.long, "after-unsubscribe-timeout")
+        renderEmpty(controller, resumed)
+        runCurrent()
+        assertTrue(controller.state.value.connected)
+        assertTrue(controller.state.value.terminalSynced)
+        assertNull(controller.state.value.terminalError)
+        controller.disconnect()
+        controller.setBackgroundMonitoring(false)
+        controller.setForeground(false)
+    }
+
+    @Test fun screenWakeResumesBackedOffReconnectWithoutForeground() = runTest {
+        val platform = ControlledPlatform(listOf(approved), pending)
+        val controller = authenticatedController(platform)
+        platform.socket.agentUpdate("working", 10, initial = true)
+        runCurrent()
+        controller.setBackgroundMonitoring(true)
+        controller.setForeground(false)
+        platform.socket.close()
+        runCurrent()
+        // Fail enough retries to sit in a long backoff.
+        for (wait in listOf(1_000L, 2_000L, 4_000L, 8_000L)) {
+            val failing = platform.nextSocket()
+            advanceTimeBy(wait + 1)
+            runCurrent()
+            failing.close()
+            runCurrent()
+        }
+        val beforeCount = platform.connections.size
+        val resumed = platform.nextSocket().apply { authenticate() }
+        controller.wakeReconnect()
+        runCurrent()
+        assertEquals(beforeCount + 1, platform.connections.size)
+        val listReq = resumed.encryptedMessages.last { it.optionalText("op") == "list" }
+        resumed.response(listReq.getValue("id").jsonPrimitive.long, listing("done", revision = 11))
+        resumed.agentUpdate("done", 11, initial = true)
+        runCurrent()
+        assertTrue(controller.state.value.agentMonitoring)
+        assertEquals(listOf("done"), platform.notifications.map { it.status })
+        controller.disconnect()
+        controller.setBackgroundMonitoring(false)
+    }
+
     @Test fun recoveryCheckpointsEvictOldPanesAtTheirHardLimit() = runTest {
         val platform = ControlledPlatform(listOf(approved), pending)
         val controller = authenticatedController(platform)
@@ -1766,6 +2009,7 @@ class RemoteControllerTest {
     private class ControlledPlatform(initial: List<Computer>, private val qr: Computer) : MobilePlatform {
         var disk = initial
         var loadRelease: CompletableDeferred<Unit>? = null
+        var connectRelease: CompletableDeferred<Unit>? = null
         var afterCommit: suspend (List<Computer>) -> Unit = {}
         var afterEncrypt: (JsonObject) -> Unit = {}
         val connections = mutableListOf<Computer>()
@@ -1789,6 +2033,7 @@ class RemoteControllerTest {
         override suspend fun connect(computer: Computer): RemoteSocket {
             val index = connections.size
             connections.add(computer)
+            connectRelease?.await()
             return sockets.getOrElse(index) { nextSocket() }
         }
         override fun randomNonce() = "nonce"
@@ -1822,6 +2067,7 @@ class RemoteControllerTest {
             get() = encryptedMessages.filter { it.optionalText("type") == "output_ack" }.drop(ackBaseline)
         fun observeAcknowledgments() { ackBaseline = encryptedMessages.count { it.optionalText("type") == "output_ack" } }
         var closed = false
+        var cancelOnClose = false
         var respondToAgentWatch = true
         var sendRelease: CompletableDeferred<Unit>? = null
         override suspend fun send(message: String) {
@@ -1839,7 +2085,10 @@ class RemoteControllerTest {
             sendRelease?.await()
         }
         override suspend fun receive() = incoming.receive()
-        override fun close() { closed = true; incoming.close() }
+        override fun close() {
+            closed = true
+            if (cancelOnClose) incoming.cancel() else incoming.close()
+        }
         fun handshake(protocol: JsonElement? = JsonPrimitive(MOBILE_PROTOCOL)) {
             incoming.trySend(obj("type" to JsonPrimitive("ready"), "client_id" to JsonPrimitive("client")).toString())
             inner(buildJsonObject {

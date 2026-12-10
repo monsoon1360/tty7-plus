@@ -24,6 +24,7 @@ class RemoteController(
     private val worker: CoroutineDispatcher = Dispatchers.Default,
     private val handshakeTimeout: Long = 10_000,
     private val requestTimeout: Long = 15_000,
+    private val foregroundProbeTimeout: Long = 4_000,
 ) {
     private val mutable = MutableStateFlow(RemoteState())
     val state = mutable.asStateFlow()
@@ -48,6 +49,10 @@ class RemoteController(
     private val requests = mutableMapOf<Long, CompletableDeferred<JsonElement>>()
     private val pendingSubscriptions = mutableMapOf<Long, TerminalFeed>()
     private var restoring: Job? = null
+    private var retryWake: CompletableDeferred<Unit>? = null
+    private var connectingInBackground = false
+    private var inboundMessages = 0L
+    private var foregroundProbe: Job? = null
     private var automaticConnection = true
     private var networkAvailable = true
     private var selectionIntent = 0L
@@ -131,18 +136,52 @@ class RemoteController(
             if (lifetime.accepts(generation)) connect(computer)
         }
     }
-    fun setForeground(foreground: Boolean) {
+    fun setForeground(foreground: Boolean, networkRefreshed: Boolean = false) {
         if (this.foreground == foreground) return
+        val wasActive = lifetime.active
         this.foreground = foreground
         updateLifetime()
-        if (foreground && mutable.value.connected) {
-            if (notificationTarget != null) refresh()
-            else mutable.value.terminalSelection?.let { (workspace, pane) -> selectTerminal(workspace, pane) }
-        } else if (!foreground && lifetime.active) {
+        if (foreground) {
+            if (mutable.value.connected) {
+                if (wasActive) probeForegroundConnection()
+                else if (notificationTarget != null) refresh()
+                if (notificationTarget == null && mutable.value.terminalError == null) {
+                    mutable.value.terminalSelection?.let { (workspace, pane) -> selectTerminal(workspace, pane) }
+                }
+            } else if (wasActive && !networkRefreshed && automaticConnection && networkAvailable) {
+                val target = mutable.value.computer
+                if (connectingInBackground && target != null && !target.pending) {
+                    connect(target)
+                } else {
+                    wakeReconnect()
+                }
+            }
+        } else if (lifetime.active) {
+            foregroundProbe?.cancel()
+            foregroundProbe = null
             invalidateTerminalIntent()
             mutable.value.terminal?.cancel()
             mutable.value = mutable.value.copy(terminal = null, terminalSynced = false)
             unsubscribeTerminal(selectionIntent)
+        }
+    }
+    fun wakeReconnect() {
+        if (!lifetime.active || !automaticConnection || !networkAvailable || mutable.value.connected) return
+        if (retryWake?.complete(Unit) == true) return
+        if (connection?.isActive != true) restoreConnection()
+    }
+    private fun probeForegroundConnection() {
+        val remote = socket ?: return
+        val generation = lifetime.generation
+        val beforeInbound = inboundMessages
+        val probeTimeout = minOf(requestTimeout, foregroundProbeTimeout)
+        refresh()
+        foregroundProbe?.cancel()
+        foregroundProbe = action {
+            delay(probeTimeout)
+            if (foreground && lifetime.accepts(generation) && socket === remote && inboundMessages == beforeInbound) {
+                remote.close()
+            }
         }
     }
     fun setBackgroundMonitoring(enabled: Boolean) {
@@ -230,8 +269,14 @@ class RemoteController(
                 // outage; otherwise a single drop can inherit the 30-second backoff.
                 if (attempt.authenticated) retryDelay = 1_000L
                 mutable.value = mutable.value.copy(status = "Reconnecting", reconnecting = true)
-                delay(retryDelay)
-                retryDelay = (retryDelay * 2).coerceAtMost(30_000L)
+                val wake = CompletableDeferred<Unit>()
+                retryWake = wake
+                try {
+                    withTimeoutOrNull(retryDelay) { wake.await() }
+                } finally {
+                    if (retryWake === wake) retryWake = null
+                }
+                retryDelay = if (wake.isCompleted) 1_000L else (retryDelay * 2).coerceAtMost(30_000L)
             }
         }
     }
@@ -244,7 +289,8 @@ class RemoteController(
                 currentCoroutineContext().ensureActive()
                 check(lifetime.accepts(generation)) { "Connection attempt is no longer foreground" }
                 require(!computer.pending || platform.nowSeconds() < (computer.expiresAt ?: 0)) { "Pairing QR expired. Scan a new QR on the computer." }
-                val remote = platform.connect(computer)
+                connectingInBackground = !foreground && !computer.pending
+                val remote = withTimeout(handshakeTimeout) { platform.connect(computer) }
                 if (!lifetime.accepts(generation) || !currentCoroutineContext().isActive) { remote.close(); throw CancellationException("Connection attempt stopped") }
                 socket = remote
                 remote.send(obj("type" to JsonPrimitive("register"), "role" to JsonPrimitive("client"), "host_id" to JsonPrimitive(computer.hostId)).toString())
@@ -269,6 +315,7 @@ class RemoteController(
                     val envelope = if (authenticated) receiveInner(remote) else withTimeout(if (computer.pending) 310_000L else 15_000L) { receiveInner(remote) }
                     val session = crypto ?: error("Encryption session missing")
                     val message = withContext(worker) { wireJson.parseToJsonElement(session.decrypt(envelope)).jsonObject }
+                    inboundMessages++
                     when (message.text("type")) {
                         "pair_pending" -> {
                             require(computer.pending && !authenticated) { "Unexpected pairing response" }
@@ -293,6 +340,7 @@ class RemoteController(
                         "authenticated" -> {
                             require(!computer.pending && !authenticated) { "Unexpected authentication" }
                             authenticated = true
+                            connectingInBackground = false
                             val renamed = computer.copy(hostName = message.text("host_name"))
                             remember(renamed)
                             currentCoroutineContext().ensureActive()
@@ -427,9 +475,15 @@ class RemoteController(
                     }
                 }
             } catch (e: TimeoutCancellationException) { fail(IllegalStateException("Connection timed out. Reconnect or scan a new pairing QR.", e)) }
-            catch (e: CancellationException) { throw e }
+            catch (e: CancellationException) {
+                if (!currentCoroutineContext().isActive) throw e
+                fail(IllegalStateException("Socket closed", e))
+            }
             catch (e: Exception) { fail(e) }
             finally {
+                connectingInBackground = false
+                foregroundProbe?.cancel()
+                foregroundProbe = null
                 polling?.cancel()
                 socket?.close(); socket = null; crypto = null
                 requests.values.forEach { it.completeExceptionally(IllegalStateException("Disconnected")) }; requests.clear()
@@ -720,6 +774,11 @@ class RemoteController(
                 }
             } } catch (e: Exception) {
                 if (e is CancellationException) throw e
+                if (e is IllegalStateException && e.message.orEmpty().startsWith("subscribe timed out;") &&
+                    lifetime.accepts(generation) && socket === remote) {
+                    remote.close()
+                    return@action
+                }
                 if (isCurrent()) retainTerminalFailure(e.message ?: "Terminal subscription failed")
             }
         }
@@ -747,15 +806,24 @@ class RemoteController(
     }
     private suspend fun unsubscribe(feed: TerminalFeed) {
         if (!feed.subscriptionRequested) return
+        val remote = socket
+        val generation = lifetime.generation
         val id = try {
             withTimeout(requestTimeout) { feed.subscriptionResult.await() }
         } catch (e: TimeoutCancellationException) {
             // An unknown remote subscription cannot be safely released by pane alone.
-            socket?.close()
+            if (lifetime.accepts(generation) && socket === remote) remote?.close()
             throw e
         } ?: return
-        request("unsubscribe", "workspace_id" to JsonPrimitive(feed.workspace),
-            "pane_id" to JsonPrimitive(feed.pane.id), "subscription_id" to JsonPrimitive(id))
+        try {
+            request("unsubscribe", "workspace_id" to JsonPrimitive(feed.workspace),
+                "pane_id" to JsonPrimitive(feed.pane.id), "subscription_id" to JsonPrimitive(id))
+        } catch (e: IllegalStateException) {
+            if (e.message.orEmpty().startsWith("unsubscribe timed out;") && lifetime.accepts(generation) && socket === remote) {
+                remote?.close()
+            }
+            throw e
+        }
     }
     private var phoneGrid: Pair<Int, Int>? = null
     private val firstPhoneGrid = CompletableDeferred<Pair<Int, Int>>()
@@ -820,6 +888,10 @@ class RemoteController(
     private suspend fun disconnectAndJoin() { val job = connection; job?.cancel(); socket?.close(); job?.join(); connection = null }
     private fun stopConnection() {
         lifetime.invalidate()
+        retryWake = null
+        connectingInBackground = false
+        foregroundProbe?.cancel()
+        foregroundProbe = null
         invalidateTerminalIntent()
         mutable.value.terminal?.cancel()
         actions.toList().forEach { it.cancel() }

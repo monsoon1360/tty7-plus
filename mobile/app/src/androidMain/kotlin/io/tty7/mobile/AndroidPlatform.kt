@@ -19,6 +19,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.Mac
@@ -141,7 +142,11 @@ class AndroidPlatform(context: Context) : MobilePlatform {
     }
     override suspend fun connect(computer: Computer): RemoteSocket = withContext(Dispatchers.IO) {
         validateRelay(computer.relayUrl, computer.tlsFingerprint)
-        val builder = OkHttpClient.Builder().pingInterval(25, TimeUnit.SECONDS).connectTimeout(10, TimeUnit.SECONDS).readTimeout(0, TimeUnit.SECONDS)
+        val builder = OkHttpClient.Builder()
+            .pingInterval(15, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.SECONDS)
         if (computer.relayUrl.startsWith("wss:")) {
             val pin = fingerprint(computer.tlsFingerprint)!!
             val trust = object : X509TrustManager {
@@ -159,19 +164,38 @@ class AndroidPlatform(context: Context) : MobilePlatform {
         }
         val client = builder.build()
         val messages = Channel<String>(128)
+        val closed = AtomicBoolean(false)
+        // Closing the channel with an exception (never Channel.cancel) ensures
+        // receive() reports a socket error instead of CancellationException,
+        // which would otherwise abort the caller's reconnect coroutine.
+        fun retireSocket(webSocket: WebSocket, cause: Throwable) {
+            if (closed.compareAndSet(false, true)) {
+                webSocket.cancel()
+                messages.close(cause)
+                while (messages.tryReceive().isSuccess) { /* discard buffered frames */ }
+                client.connectionPool.evictAll()
+                client.dispatcher.executorService.shutdown()
+            }
+        }
         suspendCancellableCoroutine { continuation ->
             val webSocket = client.newWebSocket(Request.Builder().url(computer.relayUrl).build(), object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
-                    if (continuation.isActive) continuation.resume(object : RemoteSocket {
+                    if (continuation.isActive && !closed.get()) continuation.resume(object : RemoteSocket {
                         override suspend fun send(message: String) = withContext(Dispatchers.IO) {
                             require(message.toByteArray(Charsets.UTF_8).size <= MAX_FRAME) { "Message too large" }
-                            check(webSocket.send(message)) { "Socket closed" }
+                            check(!closed.get() && webSocket.send(message)) { "Socket closed" }
                         }
-                        override suspend fun receive(): String = messages.receive()
-                        override fun close() { webSocket.cancel(); messages.cancel(); client.connectionPool.evictAll(); client.dispatcher.executorService.shutdown() }
-                    }) else webSocket.cancel()
+                        override suspend fun receive(): String {
+                            if (closed.get()) throw IllegalStateException("Socket closed")
+                            val text = messages.receive()
+                            if (closed.get()) throw IllegalStateException("Socket closed")
+                            return text
+                        }
+                        override fun close() { retireSocket(webSocket, IllegalStateException("Socket closed")) }
+                    }) else retireSocket(webSocket, IllegalStateException("Socket closed"))
                 }
                 override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (closed.get()) { webSocket.cancel(); return }
                     if (text.toByteArray(Charsets.UTF_8).size > MAX_FRAME) {
                         messages.close(IllegalStateException("Relay frame limit exceeded")); webSocket.cancel()
                         return
@@ -183,14 +207,17 @@ class AndroidPlatform(context: Context) : MobilePlatform {
                 }
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) { messages.close(IllegalStateException("Unexpected binary relay frame")); webSocket.cancel() }
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null); messages.close(IllegalStateException("Relay disconnected")) }
-                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { messages.close(IllegalStateException("Relay disconnected")) }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    messages.close(IllegalStateException("Relay disconnected"))
+                    client.connectionPool.evictAll(); client.dispatcher.executorService.shutdown()
+                }
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     messages.close(t)
                     if (continuation.isActive) continuation.resumeWithException(t)
                     client.connectionPool.evictAll(); client.dispatcher.executorService.shutdown()
                 }
             })
-            continuation.invokeOnCancellation { webSocket.cancel(); messages.cancel(); client.connectionPool.evictAll(); client.dispatcher.executorService.shutdown() }
+            continuation.invokeOnCancellation { retireSocket(webSocket, IllegalStateException("Connection canceled")) }
         }
     }
 }

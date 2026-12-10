@@ -83,11 +83,14 @@ internal class AndroidRemoteOwner private constructor(context: Context) {
 
     fun setForeground(value: Boolean) {
         foreground = value
-        if (value) {
+        val networkRestarted = if (value) {
             monitorNetwork()
-            refreshNetworkAccess()
-        }
-        controller.setForeground(value)
+            val active = connectivity.activeNetwork
+            val hasInternet = connectivity.getNetworkCapabilities(active)
+                ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+            updateNetwork(active, hasInternet)
+        } else false
+        controller.setForeground(value, networkRefreshed = networkRestarted)
         // A previous start may have been rejected while Android was pausing us.
         // Retry on foreground entry even if the controller state hasn't changed.
         if (value) updateService(controller.state.value.connectionRequested)
@@ -126,24 +129,32 @@ internal class AndroidRemoteOwner private constructor(context: Context) {
         if (instance === this) instance = null
     }
 
-    private fun updateNetwork(network: Network?, available: Boolean, blocked: Boolean = if (network == defaultNetwork) networkBlocked else false) {
+    private fun updateNetwork(network: Network?, available: Boolean, blocked: Boolean = if (network == defaultNetwork) networkBlocked else false): Boolean {
         val routeChanged = defaultNetwork != network
         defaultNetwork = network
         networkHasInternet = available
         networkBlocked = blocked
-        refreshNetworkAccess(routeChanged)
+        return refreshNetworkAccess(routeChanged)
     }
 
-    fun refreshNetworkAccess(routeChanged: Boolean = false) {
+    private fun isIdleRestricted(): Boolean {
+        if (BackgroundNetworkAccess.allowed(app)) return false
+        if (power.isDeviceIdleMode) return true
+        return Build.VERSION.SDK_INT >= 33 && power.isDeviceLightIdleMode
+    }
+
+    fun refreshNetworkAccess(routeChanged: Boolean = false): Boolean {
         // INTERNET remains set when Doze or the per-UID firewall blocks this app.
         // Retire the stale socket and restore the agent watch when access returns.
-        val idleRestricted = power.isDeviceIdleMode && !BackgroundNetworkAccess.allowed(app)
+        val idleRestricted = isIdleRestricted()
         val available = networkHasInternet && !networkBlocked && !idleRestricted
-        if (networkAvailable != available || routeChanged) {
+        val changed = networkAvailable != available || routeChanged
+        if (changed) {
             networkAvailable = available
             controller.networkChanged(available)
         }
         updateMonitor()
+        return changed && available
     }
 
     fun monitorText(): String {
@@ -156,8 +167,7 @@ internal class AndroidRemoteOwner private constructor(context: Context) {
             capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "以太网"
             else -> "网络"
         }
-        return monitorConnectionText(controller.state.value, networkName, networkBlocked,
-            power.isDeviceIdleMode && !BackgroundNetworkAccess.allowed(app))
+        return monitorConnectionText(controller.state.value, networkName, networkBlocked, isIdleRestricted())
     }
 
     private fun updateMonitor() {
@@ -197,10 +207,16 @@ internal class AndroidRemoteOwner private constructor(context: Context) {
         networkCallback = callback
         connectivity.registerDefaultNetworkCallback(callback)
         val receiver = object : BroadcastReceiver() {
-            override fun onReceive(context: Context?, intent: Intent?) { refreshNetworkAccess() }
+            override fun onReceive(context: Context?, intent: Intent?) {
+                refreshNetworkAccess()
+                if (intent?.action == Intent.ACTION_SCREEN_ON) controller.wakeReconnect()
+            }
         }
         idleReceiver = receiver
-        val filter = IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+        val filter = IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED).apply {
+            if (Build.VERSION.SDK_INT >= 33) addAction(PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
         if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
         else app.registerReceiver(receiver, filter)
     }
